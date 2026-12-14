@@ -94,6 +94,9 @@ try {
     }
 
     $taskName = 'SyncPorts-ProtonVPN-qBittorrent'
+    # Taken before the stop: the 5-minute restart trigger may relaunch the watcher before the
+    # new registration, and that watcher runs the same script, so it counts as fresh.
+    $startedAt = [datetimeoffset]::Now
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($task) {
         Stop-ScheduledTask -TaskName $taskName
@@ -106,7 +109,6 @@ try {
         if ([string]$task.State -eq 'Running') { throw 'Existing watcher did not stop; task registration was left unchanged.' }
     }
     & "$PSScriptRoot\install-task.ps1" -TaskName $taskName
-    $startedAt = [datetimeoffset]::Now
     Start-ScheduledTask -TaskName $taskName
 
     Write-Host 'Waiting for the watcher heartbeat...'

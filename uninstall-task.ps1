@@ -10,6 +10,8 @@ if (-not (Test-IsElevated)) {
 $taskName = 'SyncPorts-ProtonVPN-qBittorrent'
 $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($task) {
+    # Disable first so the 5-minute restart trigger cannot relaunch the watcher before removal.
+    Disable-ScheduledTask -TaskName $taskName | Out-Null
     Stop-ScheduledTask -TaskName $taskName
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     Write-Host "Stopped and removed '$taskName'."

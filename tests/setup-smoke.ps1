@@ -27,6 +27,7 @@ $global:SyncPortsTestFailLogin = [bool]$FailLogin
 $global:SyncPortsTesttaskState = 'Ready'
 $global:SyncPortsTeststopped = 0
 $global:SyncPortsTestremoved = $false
+$global:SyncPortsTestdisabled = $false
 $global:SyncPortsTestprompts = 0
 function Read-Host {
     param($Prompt, [switch]$AsSecureString)
@@ -49,8 +50,9 @@ function New-ScheduledTaskAction {
     return [pscustomobject]@{Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory}
 }
 function New-ScheduledTaskTrigger {
-    param([switch]$AtLogOn, $User)
-    return [pscustomobject]@{Delay=''; User=$User}
+    param([switch]$AtLogOn, $User, [switch]$Once, $At, [timespan]$RepetitionInterval, $RepetitionDuration)
+    if ($null -ne $RepetitionDuration) { throw 'Restart trigger must repeat indefinitely.' }
+    return [pscustomobject]@{Delay=''; User=$User; AtLogOn=[bool]$AtLogOn; RepetitionInterval=$RepetitionInterval}
 }
 function New-ScheduledTaskSettingsSet {
     param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd,
@@ -65,6 +67,10 @@ function Register-ScheduledTask {
     if ($Settings.ExecutionTimeLimit -ne 'PT0S') { throw 'Watcher has an execution time limit.' }
     if ($Action.WorkingDirectory -ne $testRoot) { throw 'Wrong task directory.' }
     if ($Action.Arguments -notlike '*-WindowStyle Hidden*') { throw 'Task does not request a hidden window.' }
+    if (-not @($Trigger | Where-Object AtLogOn)) { throw 'Task has no logon trigger.' }
+    if (-not @($Trigger | Where-Object { $_.RepetitionInterval -gt [timespan]::Zero -and $_.RepetitionInterval -le [timespan]::FromMinutes(5) })) {
+        throw 'Task has no trigger that relaunches a dead watcher.'
+    }
     $global:SyncPortsTestregistered = $true
 }
 function Start-ScheduledTask {
@@ -81,7 +87,12 @@ function Get-CimInstance {
     param($ClassName, $Filter)
     return [pscustomobject]@{CommandLine='powershell.exe -File "' + (Join-Path $testRoot 'watch-port.ps1') + '"'}
 }
-function Unregister-ScheduledTask { param($TaskName, [switch]$Confirm) $global:SyncPortsTestremoved=$true }
+function Disable-ScheduledTask { param($TaskName) $global:SyncPortsTestdisabled=$true }
+function Unregister-ScheduledTask {
+    param($TaskName, [switch]$Confirm)
+    if (-not $global:SyncPortsTestdisabled) { throw 'Task was removed without disabling its restart trigger first.' }
+    $global:SyncPortsTestremoved=$true
+}
 function Start-Sleep { param($Seconds, $Milliseconds) }
 
 $savedEnv = @{}

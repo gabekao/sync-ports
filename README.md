@@ -30,7 +30,7 @@ Use a Windows administrator account that also runs Proton VPN and qBittorrent. D
 
 Setup saves a local `.env`, verifies the Web UI login, installs and starts `SyncPorts-ProtonVPN-qBittorrent`, and checks for a fresh watcher heartbeat. Automatic Proton VPN recovery needs no extra opt-in. The watcher also disables qBittorrent UPnP by default when applying the forwarded port.
 
-The task starts again 30 seconds after you log in. Keep the folder in place. To move it or update settings, rerun `setup.bat` from the desired folder; existing `.env` settings are preserved. A heartbeat confirms the watcher started, not that a forwarded port is already available.
+The task starts again 30 seconds after you log in. While you are logged in, Task Scheduler also checks every 5 minutes and relaunches the watcher if it has exited, crashed or been stopped; when the watcher is already running, the check does nothing. To pause syncing, disable the task (`Disable-ScheduledTask SyncPorts-ProtonVPN-qBittorrent` as administrator) rather than only stopping it. Keep the folder in place. To move it or update settings, rerun `setup.bat` from the desired folder; existing `.env` settings are preserved. A heartbeat confirms the watcher started, not that a forwarded port is already available.
 
 ## Configuration and status
 

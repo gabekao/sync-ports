@@ -20,8 +20,14 @@ $action = New-ScheduledTaskAction `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$watchScriptPath`"" `
     -WorkingDirectory $PSScriptRoot
 
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
-$trigger.Delay = "PT30S"
+$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
+$logonTrigger.Delay = "PT30S"
+
+# Watchdog: relaunch the watcher within 5 minutes if it exits or is killed. While it runs,
+# MultipleInstances IgnoreNew makes each firing a no-op. With no -RepetitionDuration the
+# repetition never ends.
+$restartTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+$trigger = @($logonTrigger, $restartTrigger)
 
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -45,7 +51,7 @@ Register-ScheduledTask `
     -Trigger $trigger `
     -Settings $settings `
     -Principal $principal `
-    -Description "Keeps qBittorrent listen port synced with Proton VPN forwarded port via Proton VPN app log parsing, restarts winnat when the port is reserved by WSL/Docker NAT, and restarts Proton VPN services to recover a dead forwarded port." `
+    -Description "Keeps qBittorrent listen port synced with Proton VPN forwarded port via Proton VPN app log parsing, restarts winnat when the port is reserved by WSL/Docker NAT, and restarts Proton VPN services to recover a dead forwarded port. Relaunches the watcher every 5 minutes if it is not running." `
     -Force | Out-Null
 
 if ($TaskName -ne $LegacyTaskName) {
