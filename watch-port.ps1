@@ -643,16 +643,18 @@ function Update-QbtStall {
     }
 
     $summary = "qBittorrent has had 0 DHT nodes for ${stalledSeconds}s while Proton's port $($script:LastAppliedPort) is active"
+    # Logged once per stall, so it must not change from one check to the next.
+    $stableSummary = "qBittorrent has had 0 DHT nodes since $($script:DhtStallSinceAt.ToString('HH:mm:ss')) while Proton's port $($script:LastAppliedPort) is active"
     if (-not $script:Config.QbtAutoRestart) {
-        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary. Restart qBittorrent to recover (QBT_AUTO_RESTART is off)."
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$stableSummary. Restart qBittorrent to recover (QBT_AUTO_RESTART is off)."
         return
     }
     if ($script:QbtRestartsWithoutRecovery -ge 2) {
-        Write-SyncLogOnce -Key "LastStallMessage" -Level "ERROR" -Message "$summary, and $($script:QbtRestartsWithoutRecovery) restarts in a row did not bring DHT back; not restarting it again until DHT recovers. Check qBittorrent's firewall rules and Proton's split tunneling."
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "ERROR" -Message "$stableSummary, and $($script:QbtRestartsWithoutRecovery) restarts in a row did not bring DHT back; not restarting it again until DHT recovers. Check qBittorrent's firewall rules and Proton's split tunneling."
         return
     }
     if ($script:LastQbtRestartAt -and ((Get-Date) - $script:LastQbtRestartAt).TotalSeconds -lt $script:Config.QbtRestartCooldownSeconds) {
-        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary; waiting out the $($script:Config.QbtRestartCooldownSeconds)s restart cooldown."
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$stableSummary; waiting out the $($script:Config.QbtRestartCooldownSeconds)s restart cooldown."
         return
     }
 
@@ -665,7 +667,7 @@ function Update-QbtStall {
         if ($interfaceBound) {
             # Never check from the default route: qBittorrent only uses its adapter, and the default route
             # bypasses the VPN.
-            Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary, but the address of qBittorrent's network interface is unknown, so the tunnel cannot be checked and qBittorrent is not restarted."
+            Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$stableSummary, but the address of qBittorrent's network interface is unknown, so the tunnel cannot be checked and qBittorrent is not restarted."
             return
         }
         # qBittorrent uses any interface, so the default route is what it uses too.
@@ -676,7 +678,7 @@ function Update-QbtStall {
     if (-not $probe.Reachable) {
         $script:DhtProbeFailed = $true
         $detail = $(if ($probe.Error) { " ($($probe.Error))" } else { "" })
-        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary, but no DHT bootstrap node answered the watcher from $(if ($bindAddress) { $bindAddress } else { 'the default route' }) either$detail. Treating it as a network problem, so qBittorrent is not restarted."
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$stableSummary, but no DHT bootstrap node answered the watcher from $(if ($bindAddress) { $bindAddress } else { 'the default route' }) either$detail. Treating it as a network problem, so qBittorrent is not restarted."
         return
     }
     $script:DhtProbeFailed = $false
