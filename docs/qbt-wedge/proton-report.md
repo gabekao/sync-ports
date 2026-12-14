@@ -1,5 +1,7 @@
 # Bug report for Proton VPN (Windows)
 
+[Investigation and evidence](README.md) · [Setup guide](../../README.md)
+
 This public copy of the report submitted through the Proton VPN app omits log timestamps and local configuration details.
 
 ---

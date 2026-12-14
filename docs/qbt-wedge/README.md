@@ -2,6 +2,8 @@
 
 In Proton VPN's split tunneling **include mode**, a running app can stop receiving UDP on every socket when Proton reapplies its per-app filters. TCP keeps working. Restarting the app after the filters are in place restores UDP.
 
+[Guide](../README.md) · [Firewall setup](../firewall.md) · [Diagnostic captures](../diagnostics.md)
+
 ## Outcome
 
 - Removing both qBittorrent instances from Proton's split-tunnel list and restarting them prevented the UDP failure in repeated tests.
@@ -28,7 +30,7 @@ The failure followed the lifetime of the process across socket changes. The main
 
 Upstream targets: Proton VPN Windows app (split tunneling, include mode; UDP of an included app that was running when the filters were applied), and a note on qbittorrent/qBittorrent#23500 that Proton's split-tunnel app list is the trigger.
 
-Workarounds include restarting qBittorrent after an affected reconnect or taking it off the list, restarting it and relying on its adapter binding and the firewall lock. See the [recommended setup](../../README.md#qbittorrent-stuck-after-a-proton-reconnect).
+Workarounds include restarting qBittorrent after an affected reconnect or taking it off the list, restarting it and relying on its adapter binding and the firewall lock. See the [recommended setup](../../README.md#recommended-qbittorrent-settings).
 
 ## Symptom
 
@@ -124,6 +126,6 @@ Further diagnostics could include WFP audit events 5152/5157 during a stall (`DI
 ## Artifacts
 
 - The watcher saves captures under `%LOCALAPPDATA%\sync-ports\diag` by default. Keep packet captures, process dumps, logs and snapshots private. They can contain credentials, addresses and other personal data.
-- The [diagnostic build](../../README.md#diagnostic-qbittorrent-instance) ran as a second instance during the investigation.
+- The [diagnostic build](../diagnostics.md#diagnostic-qbittorrent-instance) ran as a second instance during the investigation.
 - Analysis scripts in this folder: `pcapng_summary.py <file.pcapng> summary <port>=<name> ...` (packets per 10 s per port) and `classify.py <file.pcapng> <port>=<name> ...` (DHT query/reply vs uTP per 10 s). pktmon labels tunnel packets as Ethernet; the scripts detect raw IP.
-- Watcher behaviour (auto-restart of a stuck qBittorrent, captures, diagnostic instance): see the main README.
+- See [stall recovery](../recovery.md#qbittorrent-stalls) and [diagnostic captures](../diagnostics.md) for watcher behavior.
