@@ -23,6 +23,17 @@ Restarting `winnat` needs administrator rights, which the scheduled task has. Se
 
 When Proton VPN reconnects, it removes and recreates the `ProtonVPN` adapter that qBittorrent is bound to. qBittorrent can come out of that wedged. It still listens on the forwarded port, but its DHT stays at 0 nodes, it opens no peer connections and stays firewalled, and even its own shutdown hangs. Changing the port or turning DHT off and on does not help; restarting qBittorrent does.
 
+**Cause:** Proton's split tunneling in include mode ("only selected apps use the VPN"). On every connect and reconnect, Proton removes and recreates its per-app filters, and an included app that is running at that moment can lose all incoming UDP until it is restarted. TCP keeps working. A process that was started while its app was on the list keeps the problem even after the app is removed from the list. The investigation, evidence and a report sent to Proton are in [docs/qbt-wedge](docs/qbt-wedge/README.md).
+
+**Recommended setup:**
+
+1. Take qBittorrent off Proton's split-tunnel list, then restart qBittorrent.
+2. In qBittorrent's advanced settings, set *Network interface* to `ProtonVPN` and *Optional IP address to bind to* to *All addresses*. Do not pick a specific IP or "All IPv4 addresses": if the adapter has no address when the setting is applied, qBittorrent may then use any interface.
+3. Turn on *Reannounce to all trackers when IP or port changed*. Without it, trackers keep the old port after a reconnect and qBittorrent can sit firewalled with no peers for many minutes.
+4. Run `firewall-lock.ps1` (below), because off the list Proton's kill switch no longer covers qBittorrent.
+
+In testing with this setup, reconnects (including several in quick succession) no longer wedged qBittorrent, and it was connected again about a minute and a half after a new forwarded port. The restart below remains as a fallback.
+
 A working qBittorrent finds DHT nodes within seconds, even right after a port change. So when qBittorrent reports 0 DHT nodes for `QBT_STALL_GRACE_SECONDS` (default 180) while Proton's forwarded port is active, the watcher:
 
 1. Sends its own DHT ping to qBittorrent's bootstrap nodes from the address qBittorrent listens on. If none answers, the tunnel is the problem: qBittorrent is left alone and the usual Proton recovery applies.
@@ -45,7 +56,7 @@ Because it allows only the adapter's own addresses, the lock fails closed: if Pr
 
 ## Diagnostics
 
-The cause of the stuck qBittorrent is not known yet, so the watcher records what happens around it. Each capture is a folder under `%LOCALAPPDATA%\sync-ports\diag` named after its time and kind; the newest `DIAG_KEEP` (default 10) are kept. Folders with any other name are left alone.
+The watcher can record what happens around a reconnect and a stall. It was used to find the cause above, and it stays on so future problems can be diagnosed. Each capture is a folder under `%LOCALAPPDATA%\sync-ports\diag` named after its time and kind; the newest `DIAG_KEEP` (default 10) are kept. Folders with any other name are left alone.
 
 - **Reconnect capture.** When Windows reports that the `ProtonVPN` adapter changed (or, as a fallback, when Proton's forwarded port changes), the watcher captures packets for 3 minutes after the adapter settles: UDP through the tunnel and anything on qBittorrent's port, at the network adapters. It also writes `timeline.csv` with qBittorrent's DHT nodes, connection status and external IP every 5 seconds, before/after snapshots, and copies of Proton's and qBittorrent's logs (Proton's rotate within hours). If qBittorrent's DHT recovered, the packet capture is deleted and the rest kept.
 - **Stall capture.** Before restarting a stuck qBittorrent, the watcher captures packets on its port across the whole network stack (so dropped packets show where they were dropped) while it turns DHT off and on, writes snapshots of qBittorrent's sockets, threads, the adapter and routes, dumps the stuck process, and copies the logs. If turning DHT off and on brought it back, qBittorrent is not restarted. If qBittorrent's shutdown then hangs, the hung process is dumped too before it is force-closed.
