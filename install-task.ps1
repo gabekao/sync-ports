@@ -6,6 +6,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+. "$PSScriptRoot\sync-common.ps1"
+
 $watchScriptPath = Join-Path $PSScriptRoot "watch-port.ps1"
 if (-not (Test-Path -LiteralPath $watchScriptPath)) {
     throw "watch-port.ps1 not found at '$watchScriptPath'."
@@ -65,3 +67,21 @@ if ($TaskName -ne $LegacyTaskName) {
 
 Write-Host "Scheduled task '$TaskName' created or updated for user '$userId'."
 Write-Host "Executable: $powerShellExe"
+
+# The watcher runs this task to start qBittorrent again, unelevated, after restarting a wedged qBittorrent.
+$configuredAppPath = ""
+try {
+    $configuredAppPath = (Get-SyncConfig -ScriptRoot $PSScriptRoot).QbtAppPath
+}
+catch {
+    # No usable .env yet; detect qBittorrent instead.
+}
+$qbtAppPath = Resolve-QbtAppPath -ConfiguredPath $configuredAppPath
+if ($qbtAppPath -and (Test-Path -LiteralPath $qbtAppPath)) {
+    if (Register-QbtLaunchTask -AppPath $qbtAppPath -UserId $userId) {
+        Write-Host "Scheduled task 'SyncPorts-Launch-qBittorrent' registered to relaunch '$qbtAppPath'."
+    }
+}
+else {
+    Write-Host "qBittorrent was not found, so the relaunch task was not registered. If the watcher restarts qBittorrent it will start it through Explorer. Set QBT_APP_PATH and rerun setup to register it."
+}

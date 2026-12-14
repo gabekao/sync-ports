@@ -29,6 +29,12 @@ $global:SyncPortsTeststopped = 0
 $global:SyncPortsTestremoved = $false
 $global:SyncPortsTestdisabled = $false
 $global:SyncPortsTestprompts = 0
+$global:SyncPortsTestlaunchRegistrations = 0
+$global:SyncPortsTestlaunchTask = $null
+$global:SyncPortsTestlaunchRemoved = $false
+$fakeQbt = Join-Path $testRoot 'qBittorrent Test\qbittorrent.exe'
+New-Item -ItemType Directory -Path (Split-Path $fakeQbt -Parent) | Out-Null
+Set-Content -LiteralPath $fakeQbt -Value ''
 function Read-Host {
     param($Prompt, [switch]$AsSecureString)
     $global:SyncPortsTestprompts++
@@ -42,6 +48,9 @@ function Get-ScheduledTask {
     param($TaskName)
     if ($TaskName -eq 'SyncPorts-ProtonVPN-qBittorrent' -and $global:SyncPortsTestregistered) {
         return [pscustomobject]@{State=$global:SyncPortsTesttaskState}
+    }
+    if ($TaskName -eq 'SyncPorts-Launch-qBittorrent' -and $global:SyncPortsTestlaunchTask) {
+        return $global:SyncPortsTestlaunchTask
     }
 }
 function Stop-ScheduledTask { param($TaskName) $global:SyncPortsTeststopped++; $global:SyncPortsTesttaskState='Ready' }
@@ -57,13 +66,23 @@ function New-ScheduledTaskTrigger {
 function New-ScheduledTaskSettingsSet {
     param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd,
         $MultipleInstances, $RestartCount, $RestartInterval, [timespan]$ExecutionTimeLimit,
-        [switch]$StartWhenAvailable, [switch]$Hidden)
+        [switch]$StartWhenAvailable, [switch]$Hidden, $Priority = 7)
     if ($ExecutionTimeLimit -ne [timespan]::Zero) { throw 'Unexpected execution limit.' }
-    return [pscustomobject]@{ExecutionTimeLimit='PT0S'}
+    return [pscustomobject]@{ExecutionTimeLimit='PT0S'; Priority=$Priority}
 }
-function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return [pscustomobject]@{UserId=$UserId} }
+function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return [pscustomobject]@{UserId=$UserId; RunLevel=$RunLevel} }
 function Register-ScheduledTask {
     param($TaskName, $Action, $Trigger, $Settings, $Principal, $Description, [switch]$Force)
+    if ($TaskName -eq 'SyncPorts-Launch-qBittorrent') {
+        if ($Action.Execute -ne $fakeQbt) { throw 'Launch task does not start the configured qBittorrent.' }
+        if ($Principal.RunLevel -ne 'Limited') { throw 'Launch task would start qBittorrent elevated.' }
+        if ($Settings.ExecutionTimeLimit -ne 'PT0S') { throw 'Launch task would close qBittorrent at a time limit.' }
+        if ($Settings.Priority -lt 4 -or $Settings.Priority -gt 6) { throw 'Launch task would not run qBittorrent at normal priority.' }
+        if ($Trigger) { throw 'Launch task must not start qBittorrent on its own.' }
+        $global:SyncPortsTestlaunchRegistrations++
+        $global:SyncPortsTestlaunchTask = [pscustomobject]@{State='Ready'; Actions=@($Action)}
+        return
+    }
     if ($Settings.ExecutionTimeLimit -ne 'PT0S') { throw 'Watcher has an execution time limit.' }
     if ($Action.WorkingDirectory -ne $testRoot) { throw 'Wrong task directory.' }
     if ($Action.Arguments -notlike '*-WindowStyle Hidden*') { throw 'Task does not request a hidden window.' }
@@ -90,13 +109,14 @@ function Get-CimInstance {
 function Disable-ScheduledTask { param($TaskName) $global:SyncPortsTestdisabled=$true }
 function Unregister-ScheduledTask {
     param($TaskName, [switch]$Confirm)
+    if ($TaskName -eq 'SyncPorts-Launch-qBittorrent') { $global:SyncPortsTestlaunchRemoved = $true; return }
     if (-not $global:SyncPortsTestdisabled) { throw 'Task was removed without disabling its restart trigger first.' }
     $global:SyncPortsTestremoved=$true
 }
 function Start-Sleep { param($Seconds, $Milliseconds) }
 
 $savedEnv = @{}
-$names = @('QBT_URL','QBT_USER','QBT_PASS','PROTON_AUTO_RECONNECT','PROTON_SERVICE_NAMES','SYNC_STATUS_PATH','SYNC_LOG_PATH')
+$names = @('QBT_URL','QBT_USER','QBT_PASS','PROTON_AUTO_RECONNECT','PROTON_SERVICE_NAMES','SYNC_STATUS_PATH','SYNC_LOG_PATH','QBT_APP_PATH')
 try {
     foreach ($name in $names) {
         $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -104,6 +124,7 @@ try {
     }
     $env:SYNC_STATUS_PATH = Join-Path $testRoot 'status.json'
     $env:SYNC_LOG_PATH = Join-Path $testRoot 'watch.log'
+    $env:QBT_APP_PATH = $fakeQbt
     # setup.ps1 only calls exit on failure, so reset the exit code before each run.
     $global:LASTEXITCODE = 0
     & (Join-Path $testRoot 'setup.ps1')
@@ -116,6 +137,7 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { throw "Fresh setup reported failure (exit $LASTEXITCODE)." }
     if (-not $global:SyncPortsTestregistered -or $global:SyncPortsTestprompts -ne 3) { throw 'New installation failed.' }
+    if ($global:SyncPortsTestlaunchRegistrations -ne 1) { throw 'Setup did not register the qBittorrent relaunch task.' }
     $configFile = Join-Path $testRoot '.env'
     $before = (Get-FileHash -LiteralPath $configFile).Hash
     $acl = Get-Acl -LiteralPath $configFile
@@ -128,11 +150,13 @@ try {
     if ((Get-FileHash -LiteralPath $configFile).Hash -ne $before -or $global:SyncPortsTestprompts -ne 3 -or $global:SyncPortsTeststopped -ne 1) {
         throw 'Reinstall did not preserve configuration and restart the previous task.'
     }
+    if ($global:SyncPortsTestlaunchRegistrations -ne 1) { throw 'Reinstall replaced an unchanged relaunch task.' }
     & (Join-Path $testRoot 'uninstall-task.ps1')
     if (-not $global:SyncPortsTestremoved -or $global:SyncPortsTeststopped -ne 2 -or -not (Test-Path -LiteralPath $configFile)) {
         throw 'Uninstall did not stop/remove the task and preserve configuration.'
     }
-    Write-Host 'PASS: fresh setup, credential round-trip, restricted ACL, repeat setup, heartbeat and uninstall.'
+    if (-not $global:SyncPortsTestlaunchRemoved) { throw 'Uninstall left the qBittorrent relaunch task behind.' }
+    Write-Host 'PASS: fresh setup, credential round-trip, restricted ACL, repeat setup, heartbeat, relaunch task and uninstall.'
 }
 finally {
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process') }

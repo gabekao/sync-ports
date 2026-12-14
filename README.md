@@ -19,6 +19,18 @@ Before giving qBittorrent a port, and whenever qBittorrent reports `disconnected
 
 Restarting `winnat` needs administrator rights, which the scheduled task has. Set `WINNAT_AUTO_RESTART=false` to only log collisions. Administered exclusions (marked `*` by `netsh`) are not released by a restart and are reported instead.
 
+## qBittorrent stuck after a Proton reconnect
+
+When Proton VPN reconnects, it removes and recreates the `ProtonVPN` adapter that qBittorrent is bound to. qBittorrent can come out of that wedged. It still listens on the forwarded port, but its DHT stays at 0 nodes, it opens no peer connections and stays firewalled, and even its own shutdown hangs. Changing the port or turning DHT off and on does not help; restarting qBittorrent does.
+
+A working qBittorrent finds DHT nodes within seconds, even right after a port change. So when qBittorrent reports 0 DHT nodes for `QBT_STALL_GRACE_SECONDS` (default 180) while Proton's forwarded port is active, the watcher:
+
+1. Sends its own DHT ping to qBittorrent's bootstrap nodes from the address qBittorrent listens on. If none answers, the tunnel is the problem: qBittorrent is left alone and the usual Proton recovery applies.
+2. Otherwise asks qBittorrent to quit through the Web UI, waits up to 45 seconds, and force-closes it if it has not exited.
+3. Starts qBittorrent again as you, unelevated, through the `SyncPorts-Launch-qBittorrent` scheduled task that setup registers (or through Explorer if that task is missing).
+
+Restarts are at least `QBT_RESTART_COOLDOWN_SECONDS` (default 1800) apart. After two restarts in a row that do not bring DHT back, the watcher stops restarting qBittorrent and logs an error until DHT works again. While it is handling a stalled qBittorrent, the watcher does not restart Proton VPN for a firewalled qBittorrent, because a reconnect only recreates the adapter again. Set `QBT_AUTO_RESTART=false` to only log the stall. Nothing happens when DHT is turned off in qBittorrent.
+
 ## Setup on another Windows PC
 
 1. Install Proton VPN and qBittorrent. Sign in to Proton VPN, enable port forwarding and auto-connect, and connect to a server that supports port forwarding. Keep the Proton VPN app running during setup.
@@ -28,13 +40,13 @@ Restarting `winnat` needs administrator rights, which the scheduled task has. Se
 
 Use a Windows administrator account that also runs Proton VPN and qBittorrent. Do not supply a different account at the administrator prompt. Windows PowerShell 5.1 is sufficient; the scheduled task uses PowerShell 7 if installed. Docker is not required.
 
-Setup saves a local `.env`, verifies the Web UI login, installs and starts `SyncPorts-ProtonVPN-qBittorrent`, and checks for a fresh watcher heartbeat. Automatic Proton VPN recovery needs no extra opt-in. The watcher also disables qBittorrent UPnP by default when applying the forwarded port.
+Setup saves a local `.env`, verifies the Web UI login, installs and starts `SyncPorts-ProtonVPN-qBittorrent`, registers `SyncPorts-Launch-qBittorrent` (no triggers; the watcher uses it to relaunch qBittorrent), and checks for a fresh watcher heartbeat. Automatic Proton VPN recovery needs no extra opt-in. The watcher also disables qBittorrent UPnP by default when applying the forwarded port.
 
 The task starts again 30 seconds after you log in. While you are logged in, Task Scheduler also checks every 5 minutes and relaunches the watcher if it has exited, crashed or been stopped; when the watcher is already running, the check does nothing. To pause syncing, disable the task (`Disable-ScheduledTask SyncPorts-ProtonVPN-qBittorrent` as administrator) rather than only stopping it. Keep the folder in place. To move it or update settings, rerun `setup.bat` from the desired folder; existing `.env` settings are preserved. A heartbeat confirms the watcher started, not that a forwarded port is already available.
 
 ## Configuration and status
 
-`.env.example` documents the basic settings. Setup detects the running Proton VPN client's executable path when creating `.env`; set `PROTON_APP_PATH` manually if needed so recovery can reopen a closed client. Optional overrides include `PROTONVPN_LOG_PATH`, `PROTON_SERVICE_NAMES` (default: `ProtonVPN Service`), `SYNC_POLL_SECONDS` (fallback log re-read, default 30), `QBT_POLL_SECONDS` (qBittorrent status check, default 15), `WINNAT_AUTO_RESTART` (default `true`), `BIND_RETRY_COOLDOWN_SECONDS` (default 600) and `QBT_BIND_ADDRESS` (the IPv4 address for the test bind; by default it is read from the adapter qBittorrent is bound to). Process environment variables override `.env` values.
+`.env.example` documents the basic settings. Setup detects the running Proton VPN client's executable path when creating `.env`; set `PROTON_APP_PATH` manually if needed so recovery can reopen a closed client. Optional overrides include `PROTONVPN_LOG_PATH`, `PROTON_SERVICE_NAMES` (default: `ProtonVPN Service`), `SYNC_POLL_SECONDS` (fallback log re-read, default 30), `QBT_POLL_SECONDS` (qBittorrent status check, default 15), `WINNAT_AUTO_RESTART` (default `true`), `BIND_RETRY_COOLDOWN_SECONDS` (default 600), `QBT_BIND_ADDRESS` (the IPv4 address for the test bind and the DHT check; by default it is read from the adapter qBittorrent is bound to), `QBT_AUTO_RESTART` (default `true`), `QBT_STALL_GRACE_SECONDS` (default 180), `QBT_RESTART_COOLDOWN_SECONDS` (default 1800) and `QBT_APP_PATH` (qBittorrent's executable; by default the running one, else `C:\Program Files\qBittorrent\qbittorrent.exe`). Process environment variables override `.env` values.
 
 To inspect the watcher, open PowerShell in the repo folder and run:
 
@@ -52,7 +64,7 @@ Open PowerShell as administrator in this folder and run:
 .\uninstall-task.ps1
 ```
 
-This stops and removes the scheduled task. Local configuration and logs remain available.
+This stops and removes the watcher task and removes the qBittorrent relaunch task. qBittorrent keeps running, and local configuration and logs remain available.
 
 ## Credentials
 

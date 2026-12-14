@@ -19,4 +19,11 @@ if ($task) {
 else {
     Write-Host 'Sync Ports task is not installed.'
 }
+
+$launchTaskName = 'SyncPorts-Launch-qBittorrent'
+if (Get-ScheduledTask -TaskName $launchTaskName -ErrorAction SilentlyContinue) {
+    # Not stopped first: its running instance is qBittorrent itself. Removing the task leaves it running.
+    Unregister-ScheduledTask -TaskName $launchTaskName -Confirm:$false
+    Write-Host "Removed '$launchTaskName'."
+}
 Write-Host 'Configuration, scripts and logs were kept. Proton VPN and qBittorrent were left running.'

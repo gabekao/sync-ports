@@ -100,10 +100,15 @@ function Get-SyncConfig {
     $firewallGraceSeconds = Resolve-IntValue -Name "QBT_FIREWALL_GRACE_SECONDS" -Default 180 -Minimum 10
     $reconnectCooldownSeconds = Resolve-IntValue -Name "RECONNECT_COOLDOWN_SECONDS" -Default 300 -Minimum 30
     $bindRetryCooldownSeconds = Resolve-IntValue -Name "BIND_RETRY_COOLDOWN_SECONDS" -Default 600 -Minimum 60
+    # A healthy qBittorrent finds DHT nodes within seconds, even right after a port change.
+    $qbtStallGraceSeconds = Resolve-IntValue -Name "QBT_STALL_GRACE_SECONDS" -Default 180 -Minimum 60
+    $qbtRestartCooldownSeconds = Resolve-IntValue -Name "QBT_RESTART_COOLDOWN_SECONDS" -Default 1800 -Minimum 300
 
     $qbtDisableUpnp = Resolve-BoolValue -Name "QBT_DISABLE_UPNP" -Default $true
     $autoReconnect = Resolve-BoolValue -Name "PROTON_AUTO_RECONNECT" -Default $true
     $winnatAutoRestart = Resolve-BoolValue -Name "WINNAT_AUTO_RESTART" -Default $true
+    $qbtAutoRestart = Resolve-BoolValue -Name "QBT_AUTO_RESTART" -Default $true
+    $qbtAppPath = ([string](Resolve-ConfigValue -Name "QBT_APP_PATH" -Default "")).Trim()
 
     $qbtBindAddress = ([string](Resolve-ConfigValue -Name "QBT_BIND_ADDRESS" -Default "")).Trim()
     if ($qbtBindAddress) {
@@ -143,6 +148,10 @@ function Get-SyncConfig {
         AutoReconnect = $autoReconnect
         WinnatAutoRestart = $winnatAutoRestart
         QbtBindAddress = $qbtBindAddress
+        QbtAutoRestart = $qbtAutoRestart
+        QbtStallGraceSeconds = $qbtStallGraceSeconds
+        QbtRestartCooldownSeconds = $qbtRestartCooldownSeconds
+        QbtAppPath = $qbtAppPath
     }
 }
 
@@ -687,7 +696,8 @@ function Wait-FileChange {
 }
 
 function Get-QbtWebRequestParams {
-    $webRequestParams = @{}
+    # Every request has a timeout: a wedged qBittorrent can stop answering, and the watcher must not hang on it.
+    $webRequestParams = @{ TimeoutSec = 15 }
     if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey("UseBasicParsing")) {
         $webRequestParams.UseBasicParsing = $true
     }
@@ -714,7 +724,6 @@ function Connect-Qbt {
         -Headers @{ Referer = $QbtUrl } `
         -Body @{ username = $QbtUser; password = $QbtPass } `
         -SessionVariable session `
-        -TimeoutSec 15 `
         @webRequestParams
 
     if ("$($loginResponse.Content)".Trim() -ne "Ok.") {
@@ -827,7 +836,8 @@ function Set-QbtListenPort {
     Send-QbtPreferences -QbtUrl $QbtUrl -Session $Session -Preferences $prefs
 }
 
-function Get-QbtConnectionStatus {
+function Get-QbtTransferInfo {
+    # connection_status, dht_nodes, last_external_address_v4 and transfer totals.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -845,8 +855,19 @@ function Get-QbtConnectionStatus {
         -WebSession $Session `
         @webRequestParams
 
-    $info = "$($response.Content)" | ConvertFrom-Json
-    return $info.connection_status
+    return ("$($response.Content)" | ConvertFrom-Json)
+}
+
+function Get-QbtConnectionStatus {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$QbtUrl,
+        [Parameter(Mandatory = $true)]
+        $Session
+    )
+
+    return (Get-QbtTransferInfo -QbtUrl $QbtUrl -Session $Session).connection_status
 }
 
 function Get-QbtActiveTorrentCount {
@@ -1040,5 +1061,304 @@ function Invoke-QbtPortBind {
     }
 
     Write-SyncLog -LogPath $logPath -Level "ERROR" -Message "qBittorrent could not listen on port $Port after $MaxAttempts attempts ($Reason). Look for 'Failed to listen' in qBittorrent's log."
+    return $result
+}
+
+function ConvertFrom-DhtBootstrapNodes {
+    # Parses qBittorrent's dht_bootstrap_nodes ("host:port, host:port"). Empty means libtorrent's defaults.
+    param([string]$Value)
+
+    $nodes = @()
+    foreach ($entry in ("$Value" -split ",")) {
+        $text = $entry.Trim()
+        $colon = $text.LastIndexOf(":")
+        if ($colon -lt 1) {
+            continue
+        }
+        $port = 0
+        if (-not [int]::TryParse($text.Substring($colon + 1), [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+            continue
+        }
+        $nodes += [pscustomobject]@{ Host = $text.Substring(0, $colon).Trim().Trim("[", "]"); Port = $port }
+    }
+    if ($nodes.Count -eq 0) {
+        $nodes = @(
+            [pscustomobject]@{ Host = "dht.libtorrent.org"; Port = 25401 }
+            [pscustomobject]@{ Host = "router.bittorrent.com"; Port = 6881 }
+            [pscustomobject]@{ Host = "dht.transmissionbt.com"; Port = 6881 }
+            [pscustomobject]@{ Host = "router.utorrent.com"; Port = 6881 }
+        )
+    }
+    return $nodes
+}
+
+function Test-DhtReachable {
+    # Sends a DHT ping to the bootstrap nodes from the address qBittorrent listens on and reports whether any
+    # answers. This is the control for qBittorrent's own DHT: when it works and qBittorrent still has no DHT
+    # nodes, the network is fine and qBittorrent is the problem.
+    [CmdletBinding()]
+    param(
+        [string]$BindAddress,
+        [Parameter(Mandatory = $true)]
+        $Nodes,
+        [int]$TimeoutMilliseconds = 4000
+    )
+
+    $result = [pscustomobject]@{ Reachable = $false; Sent = 0; Error = $null }
+    $address = [System.Net.IPAddress]::Any
+    if ($BindAddress) {
+        $address = [System.Net.IPAddress]::Parse($BindAddress)
+    }
+
+    $client = New-Object System.Net.Sockets.UdpClient -ArgumentList (New-Object System.Net.IPEndPoint -ArgumentList $address, 0)
+    try {
+        # Without this, an ICMP "port unreachable" from one node makes the next Receive throw (WSAECONNRESET).
+        $sioUdpConnReset = -1744830452
+        [void]$client.Client.IOControl($sioUdpConnReset, [byte[]](0, 0, 0, 0), $null)
+
+        $nodeId = -join (1..20 | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })
+        $ping = [System.Text.Encoding]::ASCII.GetBytes("d1:ad2:id20:${nodeId}e1:q4:ping1:t2:sp1:y1:qe")
+        foreach ($node in @($Nodes)) {
+            try {
+                $ip = $null
+                if (-not [System.Net.IPAddress]::TryParse($node.Host, [ref]$ip)) {
+                    $ip = [System.Net.Dns]::GetHostAddresses($node.Host) |
+                        Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } |
+                        Select-Object -First 1
+                }
+                if ($ip) {
+                    [void]$client.Send($ping, $ping.Length, (New-Object System.Net.IPEndPoint -ArgumentList $ip, ([int]$node.Port)))
+                    $result.Sent++
+                }
+            }
+            catch {
+                $result.Error = "$($node.Host): $($_.Exception.Message)"
+            }
+        }
+        if ($result.Sent -eq 0) {
+            return $result
+        }
+
+        $deadline = (Get-Date).AddMilliseconds($TimeoutMilliseconds)
+        while ($true) {
+            $remaining = [int][math]::Floor(($deadline - (Get-Date)).TotalMilliseconds)
+            if ($remaining -le 0) {
+                break
+            }
+            $client.Client.ReceiveTimeout = $remaining
+            try {
+                $from = New-Object System.Net.IPEndPoint -ArgumentList ([System.Net.IPAddress]::Any), 0
+                $reply = $client.Receive([ref]$from)
+                # A bencoded DHT response carries y=r.
+                if ([System.Text.Encoding]::ASCII.GetString($reply).Contains("1:y1:r")) {
+                    $result.Reachable = $true
+                    break
+                }
+            }
+            catch {
+                break
+            }
+        }
+    }
+    finally {
+        $client.Dispose()
+    }
+    return $result
+}
+
+function Get-QbtProcess {
+    return @(Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "qbittorrent" })
+}
+
+function Stop-QbtProcess {
+    param($Process)
+    $Process | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+function Resolve-QbtAppPath {
+    # QBT_APP_PATH, else the running qBittorrent's executable, else the default install location.
+    param([string]$ConfiguredPath)
+
+    if ($ConfiguredPath) {
+        return $ConfiguredPath
+    }
+    $running = @(Get-QbtProcess | Where-Object { $_.Path }) | Select-Object -First 1
+    if ($running) {
+        return [string]$running.Path
+    }
+    foreach ($candidate in @("$env:ProgramFiles\qBittorrent\qbittorrent.exe", "${env:ProgramFiles(x86)}\qBittorrent\qbittorrent.exe")) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Register-QbtLaunchTask {
+    # A task without triggers that starts qBittorrent as the signed-in user, unelevated. The watcher runs elevated
+    # inside its own task, so a qBittorrent it started directly would run as administrator and be closed whenever
+    # the watcher's task stops. Left unchanged when it already starts this executable.
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AppPath,
+        [string]$TaskName = "SyncPorts-Launch-qBittorrent",
+        [string]$UserId = "$env:USERDOMAIN\$env:USERNAME"
+    )
+
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($existing -and @($existing.Actions | Where-Object { "$($_.Execute)".Trim('"') -eq $AppPath }).Count) {
+        return $false
+    }
+
+    $action = New-ScheduledTaskAction -Execute $AppPath -WorkingDirectory (Split-Path -Path $AppPath -Parent)
+    # No time limit: Task Scheduler would close qBittorrent when it ran out. Priority 5 is the normal class;
+    # the task default (7) would run qBittorrent below normal.
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -DontStopOnIdleEnd `
+        -MultipleInstances Parallel `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -Priority 5
+    $principal = New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel Limited
+
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $action `
+        -Settings $settings `
+        -Principal $principal `
+        -Description "Started by the Sync Ports watcher to relaunch qBittorrent as the signed-in user after restarting it. Has no triggers of its own." `
+        -Force | Out-Null
+    return $true
+}
+
+function Start-QbtAsUser {
+    # Starts qBittorrent in the user's desktop session, unelevated and outside the watcher's task. Returns how:
+    # "task" (the launch task) or "explorer" (the desktop shell, when the task is missing or -SkipTask).
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AppPath,
+        [string]$TaskName = "SyncPorts-Launch-qBittorrent",
+        [switch]$SkipTask
+    )
+
+    if (-not $SkipTask) {
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($task -and @($task.Actions | Where-Object { "$($_.Execute)".Trim('"') -eq $AppPath }).Count) {
+            try {
+                Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+                return "task"
+            }
+            catch {
+                # Fall through to Explorer.
+            }
+        }
+    }
+
+    # Explorer hands the launch to the running desktop shell, which starts it as the unelevated user.
+    Start-Process -FilePath (Join-Path $env:WINDIR "explorer.exe") -ArgumentList "`"$AppPath`""
+    return "explorer"
+}
+
+function Invoke-QbtShutdown {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$QbtUrl,
+        [Parameter(Mandatory = $true)]
+        $Session
+    )
+
+    $webRequestParams = Get-QbtWebRequestParams
+    Invoke-WebRequest `
+        -Uri "$QbtUrl/api/v2/app/shutdown" `
+        -Method POST `
+        -Headers @{ Referer = $QbtUrl } `
+        -WebSession $Session `
+        @webRequestParams | Out-Null
+}
+
+function Wait-QbtWebUi {
+    # Returns a Web API session once qBittorrent answers, or $null after the timeout.
+    param(
+        [Parameter(Mandatory = $true)]
+        $Config,
+        [int]$TimeoutSeconds = 90
+    )
+
+    for ($i = 0; $i -lt [math]::Ceiling($TimeoutSeconds / 3); $i++) {
+        Start-Sleep -Seconds 3
+        try {
+            return (Connect-Qbt -QbtUrl $Config.QbtUrl -QbtUser $Config.QbtUser -QbtPass $Config.QbtPass)
+        }
+        catch {
+            # Still starting.
+        }
+    }
+    return $null
+}
+
+function Restart-Qbittorrent {
+    # Restarts a wedged qBittorrent: asks it to quit, force-closes it if it has not exited (a wedged qBittorrent
+    # can hang in its own shutdown), then starts it again as the signed-in user. Returns a new Web API session in
+    # .Session once qBittorrent answers again.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Config,
+        $Session,
+        [int]$ShutdownTimeoutSeconds = 45,
+        [int]$StartTimeoutSeconds = 90
+    )
+
+    $logPath = $Config.LogPath
+    $result = [pscustomobject]@{ Success = $false; Forced = $false; LaunchMethod = $null; Session = $null; Message = $null }
+
+    $appPath = Resolve-QbtAppPath -ConfiguredPath $Config.QbtAppPath
+    if (-not $appPath -or -not (Test-Path -LiteralPath $appPath)) {
+        $result.Message = "qBittorrent's executable was not found ('$appPath'); set QBT_APP_PATH."
+        return $result
+    }
+
+    if (@(Get-QbtProcess).Count) {
+        if ($Session) {
+            try {
+                Invoke-QbtShutdown -QbtUrl $Config.QbtUrl -Session $Session
+            }
+            catch {
+                Write-SyncLog -LogPath $logPath -Level "WARN" -Message "qBittorrent did not accept the shutdown request: $($_.Exception.Message)"
+            }
+        }
+        for ($i = 0; $i -lt $ShutdownTimeoutSeconds -and @(Get-QbtProcess).Count; $i++) {
+            Start-Sleep -Seconds 1
+        }
+
+        $remaining = @(Get-QbtProcess)
+        if ($remaining.Count) {
+            $result.Forced = $true
+            Write-SyncLog -LogPath $logPath -Level "WARN" -Message "qBittorrent did not exit within ${ShutdownTimeoutSeconds}s of the shutdown request; force-closing it."
+            Stop-QbtProcess -Process $remaining
+            for ($i = 0; $i -lt 15 -and @(Get-QbtProcess).Count; $i++) {
+                Start-Sleep -Seconds 1
+            }
+            if (@(Get-QbtProcess).Count) {
+                $result.Message = "qBittorrent could not be closed, so it was not restarted."
+                return $result
+            }
+        }
+    }
+
+    $result.LaunchMethod = Start-QbtAsUser -AppPath $appPath
+    $newSession = Wait-QbtWebUi -Config $Config -TimeoutSeconds $StartTimeoutSeconds
+    if (-not $newSession -and $result.LaunchMethod -eq "task" -and -not @(Get-QbtProcess).Count) {
+        # The launch task did not start it; let the desktop shell try.
+        $result.LaunchMethod = Start-QbtAsUser -AppPath $appPath -SkipTask
+        $newSession = Wait-QbtWebUi -Config $Config -TimeoutSeconds $StartTimeoutSeconds
+    }
+
+    $result.Session = $newSession
+    $result.Success = [bool]$newSession
+    if (-not $newSession) {
+        $result.Message = "qBittorrent did not answer on $($Config.QbtUrl) within ${StartTimeoutSeconds}s of being started ($($result.LaunchMethod))."
+    }
     return $result
 }

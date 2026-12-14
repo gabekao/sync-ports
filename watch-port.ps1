@@ -41,6 +41,14 @@ $script:BindFailedPort = $null
 $script:BindFailedAt = $null
 $script:LastSkippedRepairMessage = $null
 
+$script:DhtNodes = $null
+$script:DhtStallSinceAt = $null
+$script:DhtProbeFailed = $false
+$script:QbtRestartCount = 0
+$script:LastQbtRestartAt = $null
+$script:QbtRestartsWithoutRecovery = 0
+$script:LastStallMessage = $null
+
 function Format-StatusTime {
     param($Time)
     if ($Time) {
@@ -78,6 +86,10 @@ function Update-WatcherStatus {
         lastWinnatRestartAt = Format-StatusTime $script:LastWinnatRestartAt
         reconnectCount = $script:ReconnectCount
         lastReconnectAt = Format-StatusTime $script:LastReconnectAt
+        dhtNodes = $script:DhtNodes
+        dhtStallSince = Format-StatusTime $script:DhtStallSinceAt
+        qbtRestartCount = $script:QbtRestartCount
+        lastQbtRestartAt = Format-StatusTime $script:LastQbtRestartAt
         protonVpnLogPath = $script:Config.ProtonVpnLogPath
         logPath = $script:Config.LogPath
     }
@@ -163,7 +175,8 @@ function Get-QbtSession {
             -QbtPass $script:Config.QbtPass
         $script:LastLoggedQbtError = $null
         # A new session usually means qBittorrent (re)started, and a restart can fail to bind a reserved
-        # port again. Check its listener soon instead of waiting for the next poll.
+        # port again. Check its listener soon instead of waiting for the next poll. Its DHT starts over too.
+        $script:DhtStallSinceAt = $null
         Request-LivenessCheck -InSeconds 3
         return $script:QbtSession
     }
@@ -343,7 +356,9 @@ function Update-QbtLiveness {
     }
 
     try {
-        $script:ConnectionStatus = Get-QbtConnectionStatus -QbtUrl $script:Config.QbtUrl -Session $session
+        $info = Get-QbtTransferInfo -QbtUrl $script:Config.QbtUrl -Session $session
+        $script:ConnectionStatus = $info.connection_status
+        $script:DhtNodes = $(if ($info.PSObject.Properties.Name -contains "dht_nodes") { [int]$info.dht_nodes } else { $null })
         # The torrent count only matters for the firewalled check, so skip that request otherwise.
         $script:ActiveTorrents = $null
         if ($script:ConnectionStatus -eq "firewalled") {
@@ -389,12 +404,131 @@ function Update-QbtLiveness {
     else {
         $script:DisconnectedSinceAt = $null
     }
+
+    try {
+        Update-QbtStall -Session $session
+    }
+    catch {
+        $script:QbtSession = $null
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "qBittorrent stall check failed: $($_.Exception.Message)"
+    }
+}
+
+function Update-QbtStall {
+    # qBittorrent can wedge after Proton recreates the VPN adapter it is bound to: it still listens, but its DHT
+    # stays at 0 nodes, it opens no peer connections and stays firewalled, and even its own shutdown hangs.
+    # Changing the port or toggling DHT does not help; only restarting qBittorrent does. A healthy qBittorrent
+    # finds DHT nodes within seconds, so a long run of 0 nodes while the tunnel can reach DHT marks the wedge.
+    param(
+        [Parameter(Mandatory = $true)]
+        $Session
+    )
+
+    if ($null -eq $script:DhtNodes -or $script:DhtNodes -gt 0) {
+        if ($script:DhtNodes -gt 0 -and $script:QbtRestartsWithoutRecovery -gt 0) {
+            Write-SyncLog -LogPath $script:Config.LogPath -Message "qBittorrent's DHT is working again ($($script:DhtNodes) nodes)."
+            $script:QbtRestartsWithoutRecovery = 0
+        }
+        $script:DhtStallSinceAt = $null
+        $script:DhtProbeFailed = $false
+        $script:LastStallMessage = $null
+        return
+    }
+
+    # A missing listener is the bind repair's job, and without an active Proton port the tunnel is the problem.
+    $portActive = $script:LastPortStatus -and $script:LastPortStatus.State -eq "active" -and
+        "$($script:LastPortStatus.Port)" -eq "$($script:LastAppliedPort)"
+    if ($script:ConnectionStatus -notin @("connected", "firewalled") -or -not $portActive) {
+        $script:DhtStallSinceAt = $null
+        $script:DhtProbeFailed = $false
+        return
+    }
+
+    if (-not $script:DhtStallSinceAt) {
+        $prefs = Get-QbtPreferences -QbtUrl $script:Config.QbtUrl -Session $Session
+        if (($prefs.PSObject.Properties.Name -contains "dht") -and -not $prefs.dht) {
+            # 0 nodes is expected with DHT turned off.
+            return
+        }
+        $script:DhtStallSinceAt = Get-Date
+        return
+    }
+
+    $stalledSeconds = [math]::Round(((Get-Date) - $script:DhtStallSinceAt).TotalSeconds)
+    if ($stalledSeconds -lt $script:Config.QbtStallGraceSeconds) {
+        return
+    }
+
+    $summary = "qBittorrent has had 0 DHT nodes for ${stalledSeconds}s while Proton's port $($script:LastAppliedPort) is active"
+    if (-not $script:Config.QbtAutoRestart) {
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary. Restart qBittorrent to recover (QBT_AUTO_RESTART is off)."
+        return
+    }
+    if ($script:QbtRestartsWithoutRecovery -ge 2) {
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "ERROR" -Message "$summary, and $($script:QbtRestartsWithoutRecovery) restarts in a row did not bring DHT back; not restarting it again until DHT recovers. Check qBittorrent's firewall rules and Proton's split tunneling."
+        return
+    }
+    if ($script:LastQbtRestartAt -and ((Get-Date) - $script:LastQbtRestartAt).TotalSeconds -lt $script:Config.QbtRestartCooldownSeconds) {
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary; waiting out the $($script:Config.QbtRestartCooldownSeconds)s restart cooldown."
+        return
+    }
+
+    # Control: can the tunnel itself reach DHT? If not, qBittorrent is not the problem.
+    $prefs = Get-QbtPreferences -QbtUrl $script:Config.QbtUrl -Session $Session
+    $bindAddress = Resolve-QbtBindAddress -Config $script:Config -Preferences $prefs
+    if ($bindAddress -eq "0.0.0.0") {
+        $bindAddress = $null
+    }
+    $bootstrap = $(if ($prefs.PSObject.Properties.Name -contains "dht_bootstrap_nodes") { [string]$prefs.dht_bootstrap_nodes } else { "" })
+    $probe = Test-DhtReachable -BindAddress $bindAddress -Nodes (ConvertFrom-DhtBootstrapNodes -Value $bootstrap)
+    if (-not $probe.Reachable) {
+        $script:DhtProbeFailed = $true
+        $detail = $(if ($probe.Error) { " ($($probe.Error))" } else { "" })
+        Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary, but no DHT bootstrap node answered the watcher from $(if ($bindAddress) { $bindAddress } else { 'the default route' }) either$detail. Treating it as a network problem, so qBittorrent is not restarted."
+        return
+    }
+    $script:DhtProbeFailed = $false
+
+    Invoke-QbtRestart -Session $Session -Reason "$summary, yet DHT bootstrap nodes answer the watcher from $(if ($bindAddress) { $bindAddress } else { 'the default route' })"
+}
+
+function Invoke-QbtRestart {
+    param(
+        $Session,
+        [Parameter(Mandatory = $true)]
+        [string]$Reason
+    )
+
+    Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Restarting qBittorrent: $Reason."
+    $script:QbtRestartCount++
+    $script:QbtRestartsWithoutRecovery++
+    $script:LastQbtRestartAt = Get-Date
+    $script:DhtStallSinceAt = $null
+    $script:FirewalledSinceAt = $null
+    $script:LastStallMessage = $null
+    Update-WatcherStatus -State "restarting-qbittorrent" -HeartbeatOnly
+
+    $result = Restart-Qbittorrent -Config $script:Config -Session $Session
+    $script:QbtSession = $result.Session
+    if ($result.Success) {
+        Write-SyncLog -LogPath $script:Config.LogPath -Message "qBittorrent restarted (started via $($result.LaunchMethod)$(if ($result.Forced) { ', after force-closing the hung process' }))."
+    }
+    else {
+        Write-SyncLog -LogPath $script:Config.LogPath -Level "ERROR" -Message "Restarting qBittorrent failed: $($result.Message)"
+    }
+    Request-LivenessCheck -InSeconds 5
+    Update-WatcherStatus -State $(if ($result.Success) { "running" } else { "degraded" }) -HeartbeatOnly
 }
 
 function Get-ReconnectReason {
     $grace = $script:Config.FirewallGraceSeconds
 
-    if ($script:FirewalledSinceAt -and ((Get-Date) - $script:FirewalledSinceAt).TotalSeconds -ge $grace) {
+    # While qBittorrent's DHT is stalled and the tunnel has not been shown to be at fault, being firewalled is a
+    # symptom of a wedged qBittorrent; Update-QbtStall restarts qBittorrent instead. A Proton reconnect would only
+    # change the port and recreate the adapter, which is what wedges qBittorrent in the first place.
+    $qbtStalled = $script:DhtStallSinceAt -and -not $script:DhtProbeFailed -and $script:Config.QbtAutoRestart -and
+        $script:QbtRestartsWithoutRecovery -lt 2
+    if (-not $qbtStalled -and $script:FirewalledSinceAt -and ((Get-Date) - $script:FirewalledSinceAt).TotalSeconds -ge $grace) {
         return "qBittorrent has been firewalled for $([math]::Round(((Get-Date) - $script:FirewalledSinceAt).TotalSeconds))s with $($script:ActiveTorrents) active torrent(s)"
     }
 
@@ -430,7 +564,7 @@ try {
     $script:Config = Get-SyncConfig -ScriptRoot $PSScriptRoot
     $script:WatcherStartedAt = Get-Date
 
-    Write-SyncLog -LogPath $script:Config.LogPath -Message "Watcher starting. AutoReconnect=$($script:Config.AutoReconnect) WinnatAutoRestart=$($script:Config.WinnatAutoRestart)."
+    Write-SyncLog -LogPath $script:Config.LogPath -Message "Watcher starting. AutoReconnect=$($script:Config.AutoReconnect) WinnatAutoRestart=$($script:Config.WinnatAutoRestart) QbtAutoRestart=$($script:Config.QbtAutoRestart)."
     if (($script:Config.AutoReconnect -or $script:Config.WinnatAutoRestart) -and -not (Test-IsElevated)) {
         Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "This process is not elevated, so Proton service restarts and winnat restarts will be skipped. Re-run install-task.ps1 so the task runs with highest privileges."
     }
