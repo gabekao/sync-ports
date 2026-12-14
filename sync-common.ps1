@@ -1466,3 +1466,163 @@ function Restart-Qbittorrent {
     }
     return $result
 }
+
+# --- Firewall lock (firewall-lock.ps1) -----------------------------------------------------------------------------
+# Windows Firewall block rules that leave qBittorrent only the VPN adapter's own addresses (plus loopback). A block
+# rule beats any allow rule, so if qBittorrent ever sends from another address (its binding reset, a fallback to
+# "any interface", RSS over the default route), Windows drops it. If Proton gives the adapter a new address the
+# rules fail closed: qBittorrent is cut off until firewall-lock.ps1 is run again.
+
+function Get-QbtFirewallLockGroup {
+    return "sync-ports qBittorrent tunnel lock"
+}
+
+function ConvertTo-IpBigInteger {
+    param([byte[]]$Bytes)
+
+    $value = [System.Numerics.BigInteger]::Zero
+    foreach ($byte in $Bytes) {
+        $value = ($value * 256) + $byte
+    }
+    return $value
+}
+
+function ConvertFrom-IpBigInteger {
+    # Dotted IPv4, or all eight IPv6 groups without "::" compression so no embedded-IPv4 form can appear.
+    param(
+        [System.Numerics.BigInteger]$Value,
+        [int]$Bits
+    )
+
+    $count = [int]($Bits / 8)
+    $bytes = New-Object byte[] $count
+    for ($i = $count - 1; $i -ge 0; $i--) {
+        $bytes[$i] = [byte][int]($Value % 256)
+        $Value = [System.Numerics.BigInteger]::Divide($Value, 256)
+    }
+    if ($Bits -eq 32) {
+        return ($bytes -join ".")
+    }
+    $groups = for ($i = 0; $i -lt 16; $i += 2) {
+        "{0:x}" -f (([int]$bytes[$i] -shl 8) -bor [int]$bytes[$i + 1])
+    }
+    return ($groups -join ":")
+}
+
+function Format-IpSpan {
+    param(
+        [System.Numerics.BigInteger]$Start,
+        [System.Numerics.BigInteger]$End,
+        [int]$Bits
+    )
+
+    $first = ConvertFrom-IpBigInteger -Value $Start -Bits $Bits
+    if ($Start -eq $End) {
+        return $first
+    }
+    return "$first-$(ConvertFrom-IpBigInteger -Value $End -Bits $Bits)"
+}
+
+function ConvertTo-IpRangeComplement {
+    # Firewall address ranges covering every IPv4 and IPv6 address except the -Allowed ones (addresses or CIDR
+    # prefixes such as 10.2.0.2, 127.0.0.0/8 or ::1). A family with nothing allowed is covered whole.
+    param([Parameter(Mandatory = $true)][string[]]$Allowed)
+
+    $spans = foreach ($entry in $Allowed) {
+        $parts = ([string]$entry).Trim() -split "/", 2
+        $addressText = $parts[0] -replace "%.*$", ""
+        $address = $null
+        # IPv4 must be four dotted numbers: TryParse alone would also take shorthand such as "10.2.0".
+        $shapeOk = ($addressText -match ":") -or ($addressText -match "^\d{1,3}(\.\d{1,3}){3}$")
+        if (-not $shapeOk -or -not [System.Net.IPAddress]::TryParse($addressText, [ref]$address)) {
+            throw "'$entry' is not an IP address."
+        }
+        $bits = if ($address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) { 32 } else { 128 }
+        $prefix = $bits
+        if ($parts.Count -gt 1 -and -not [int]::TryParse($parts[1], [ref]$prefix)) {
+            throw "'$entry' has a bad prefix length."
+        }
+        if ($prefix -lt 0 -or $prefix -gt $bits) {
+            throw "'$entry' has a bad prefix length."
+        }
+        $size = [System.Numerics.BigInteger]::Pow(2, $bits - $prefix)
+        $value = ConvertTo-IpBigInteger -Bytes $address.GetAddressBytes()
+        $start = $value - ($value % $size)
+        [pscustomobject]@{ Bits = $bits; Start = $start; End = $start + $size - 1 }
+    }
+
+    $ranges = New-Object System.Collections.Generic.List[string]
+    foreach ($bits in @(32, 128)) {
+        $cursor = [System.Numerics.BigInteger]::Zero
+        $max = [System.Numerics.BigInteger]::Pow(2, $bits) - 1
+        $familySpans = @($spans | Where-Object { $_.Bits -eq $bits } | Sort-Object -Property Start)
+        foreach ($span in $familySpans) {
+            if ($span.Start -gt $cursor) {
+                $ranges.Add((Format-IpSpan -Start $cursor -End ($span.Start - 1) -Bits $bits))
+            }
+            if (($span.End + 1) -gt $cursor) {
+                $cursor = $span.End + 1
+            }
+        }
+        if ($cursor -le $max) {
+            $ranges.Add((Format-IpSpan -Start $cursor -End $max -Bits $bits))
+        }
+    }
+    return $ranges.ToArray()
+}
+
+function ConvertTo-PortRangeComplement {
+    # Port ranges covering 1-65535 except the -Excluded ports.
+    param([int[]]$Excluded = @())
+
+    $ranges = New-Object System.Collections.Generic.List[string]
+    $next = 1
+    foreach ($port in @($Excluded | Where-Object { $_ -ge 1 -and $_ -le 65535 } | Sort-Object -Unique)) {
+        if ($port -gt $next) {
+            $ranges.Add($(if ($port - 1 -eq $next) { "$next" } else { "$next-$($port - 1)" }))
+        }
+        $next = $port + 1
+    }
+    if ($next -le 65535) {
+        $ranges.Add($(if ($next -eq 65535) { "65535" } else { "$next-65535" }))
+    }
+    return $ranges.ToArray()
+}
+
+function Get-InterfaceTunnelAddresses {
+    # The usable addresses on an adapter: preferred, and not IPv6 link-local.
+    param([string]$InterfaceAlias)
+
+    return @(Get-NetIPAddress -InterfaceAlias $InterfaceAlias -ErrorAction SilentlyContinue |
+        Where-Object { [string]$_.AddressState -eq "Preferred" -and -not ([string]$_.IPAddress).StartsWith("fe80", [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { [string]$_.IPAddress } | Sort-Object -Unique)
+}
+
+function Get-QbtFirewallLockState {
+    # The rules firewall-lock.ps1 created, the adapter and addresses they allow, and any address that adapter has now
+    # that they would block (Proton changed it, so qBittorrent is cut off until firewall-lock.ps1 runs again).
+    # Returns $null when there are no lock rules.
+    $rules = @(Get-NetFirewallRule -Group (Get-QbtFirewallLockGroup) -ErrorAction SilentlyContinue)
+    if (-not $rules.Count) {
+        return $null
+    }
+
+    $alias = $null
+    $allowed = @()
+    foreach ($rule in $rules) {
+        if ([string]$rule.Description -match "Interface: (?<alias>[^;]+); allowed addresses: (?<addresses>[^;]+);") {
+            $alias = $Matches["alias"].Trim()
+            $allowed = @($Matches["addresses"] -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            break
+        }
+    }
+    $current = if ($alias) { @(Get-InterfaceTunnelAddresses -InterfaceAlias $alias) } else { @() }
+    return [pscustomobject]@{
+        Rules = $rules.Count
+        Disabled = @($rules | Where-Object { [string]$_.Enabled -ne "True" }).Count
+        InterfaceAlias = $alias
+        AllowedAddresses = $allowed
+        CurrentAddresses = $current
+        UnallowedAddresses = @($current | Where-Object { $_ -notin $allowed })
+    }
+}

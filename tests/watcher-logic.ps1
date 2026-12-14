@@ -307,7 +307,7 @@ Start Port    End Port
     # --- Watcher stall detection (functions loaded from watch-port.ps1) ------------------------------
     $watcherAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'watch-port.ps1'), [ref]$null, [ref]$null)
     $wanted = @('Format-StatusTime', 'Write-SyncLogOnce', 'Request-LivenessCheck', 'Update-QbtStall', 'Invoke-QbtRestart', 'Get-ReconnectReason',
-        'Update-AdapterState', 'Start-ReconnectDiag', 'Update-ReconnectDiag', 'Complete-ReconnectDiag')
+        'Update-AdapterState', 'Start-ReconnectDiag', 'Update-ReconnectDiag', 'Complete-ReconnectDiag', 'Update-FirewallLockState')
     $watcherFunctions = $watcherAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)
     Assert-True (@($watcherFunctions).Count -eq $wanted.Count) 'finds the stall functions in watch-port.ps1'
     $watcherFunctionsPath = Join-Path $testRoot 'watcher-functions.ps1'
@@ -466,6 +466,9 @@ Start Port    End Port
     $script:Config.DiagEnabled = $true
     $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $true; IPv4 = '10.2.0.2'; Signature = 'Up|if36|fe80::1' }
     function Get-ProtonAdapterState { param($Alias) return $global:SyncPortsTestAdapter }
+    $global:SyncPortsTestLock = $null
+    function Get-QbtFirewallLockState { return $global:SyncPortsTestLock }
+    $script:LastFirewallLockMessage = $null
     function Start-DiagPacketCapture {
         param($Config, $Folder, $Name, $Filters, $Components, $FileSizeMB)
         $described = @($Filters | ForEach-Object { (@($_.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$($_.Value)" })) -join '+' }) -join ','
@@ -535,6 +538,36 @@ Start Port    End Port
     Assert-Calls @('probe  dht.libtorrent.org', 'restart qbittorrent') 'checks DHT from the default route when qBittorrent uses any interface'
     $global:SyncPortsTestPrefsExtra = @{}
     $script:Config.QbtBindAddress = '10.2.0.2'
+
+    # --- Firewall lock state --------------------------------------------------------------------------
+    function Get-LogTail { return [string](@(Get-Content -LiteralPath $log) | Select-Object -Last 1) }
+    $script:LastFirewallLockMessage = $null
+    $global:SyncPortsTestLock = $null
+    Update-FirewallLockState
+    Assert-True ((Get-LogTail) -like '*No qBittorrent firewall lock rules*') 'notes when there is no firewall lock'
+    $global:SyncPortsTestLock = [pscustomobject]@{ Rules = 6; Disabled = 0; InterfaceAlias = 'ProtonVPN'; AllowedAddresses = @('10.2.0.2'); CurrentAddresses = @('10.2.0.2'); UnallowedAddresses = @() }
+    Update-FirewallLockState
+    Assert-True ((Get-LogTail) -like '*INFO*6 rules limit qBittorrent to 10.2.0.2 on ProtonVPN*') 'logs the lock and what it allows'
+    $lines = @(Get-Content -LiteralPath $log).Count
+    Update-FirewallLockState
+    Assert-True (@(Get-Content -LiteralPath $log).Count -eq $lines) 'does not repeat an unchanged lock message'
+    $global:SyncPortsTestLock = [pscustomobject]@{ Rules = 6; Disabled = 0; InterfaceAlias = 'ProtonVPN'; AllowedAddresses = @('10.2.0.2'); CurrentAddresses = @('10.2.0.3'); UnallowedAddresses = @('10.2.0.3') }
+    Update-FirewallLockState
+    Assert-True ((Get-LogTail) -like '*WARN*now has 10.2.0.3*does not allow (it allows 10.2.0.2)*firewall-lock.ps1 again*') 'warns when Proton''s address is outside the lock'
+    $global:SyncPortsTestLock = [pscustomobject]@{ Rules = 6; Disabled = 2; InterfaceAlias = 'ProtonVPN'; AllowedAddresses = @('10.2.0.2'); CurrentAddresses = @('10.2.0.2'); UnallowedAddresses = @() }
+    Update-FirewallLockState
+    Assert-True ((Get-LogTail) -like '*WARN*2 of the 6*disabled*') 'warns when lock rules are disabled'
+    function Get-QbtFirewallLockState { throw 'access denied' }
+    Update-FirewallLockState
+    Assert-True ((Get-LogTail) -like '*WARN*Cannot read*access denied*') 'a failed rule read is a warning, not a crash'
+    function Get-QbtFirewallLockState { $global:SyncPortsTestCalls.Add('lock state'); return $global:SyncPortsTestLock }
+    $global:SyncPortsTestCalls.Clear()
+    $script:ReconnectDiag = $null
+    $script:Config.DiagEnabled = $false
+    $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $true; IPv4 = '10.2.0.2'; Signature = 'Up|if36|10.2.0.2/32' }
+    $script:AdapterState = [pscustomobject]@{ Present = $false; IPv4 = $null; Signature = 'missing' }
+    Update-AdapterState
+    Assert-True ($global:SyncPortsTestCalls -contains 'lock state') 'an adapter change re-checks the firewall lock'
 
     # --- Resolve-QbtBindAddress -----------------------------------------------------------------------
     $noOverride = [pscustomobject]@{ QbtBindAddress = '' }

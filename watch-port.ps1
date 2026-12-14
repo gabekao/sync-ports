@@ -50,6 +50,7 @@ $script:QbtRestartCount = 0
 $script:LastQbtRestartAt = $null
 $script:QbtRestartsWithoutRecovery = 0
 $script:LastStallMessage = $null
+$script:LastFirewallLockMessage = $null
 
 $script:NetChangeRegistered = $false
 $script:AdapterAlias = "ProtonVPN"
@@ -206,6 +207,7 @@ function Update-AdapterState {
 
     Write-SyncLog -LogPath $script:Config.LogPath -Message "The $($script:AdapterAlias) adapter changed: $($previous.Signature) -> $($state.Signature)."
     Request-LivenessCheck -InSeconds 2
+    Update-FirewallLockState
     if ($script:ReconnectDiag) {
         # Proton takes the adapter down and up again; keep capturing until it has been stable for 3 minutes.
         $limit = $script:ReconnectDiag.StartedAt.AddMinutes(10)
@@ -215,6 +217,32 @@ function Update-AdapterState {
     }
     elseif ($script:Config.DiagEnabled -and $script:Config.DiagReconnectCapture) {
         Start-ReconnectDiag -Trigger "the $($script:AdapterAlias) adapter changed from '$($previous.Signature)' to '$($state.Signature)'"
+    }
+}
+
+function Update-FirewallLockState {
+    # Logs what firewall-lock.ps1 set up, and warns when the VPN adapter has an address the lock would block: the
+    # lock fails closed, so qBittorrent is cut off until firewall-lock.ps1 runs again.
+    try {
+        $lock = Get-QbtFirewallLockState
+    }
+    catch {
+        Write-SyncLogOnce -Key "LastFirewallLockMessage" -Level "WARN" -Message "Cannot read the qBittorrent firewall lock rules: $($_.Exception.Message)"
+        return
+    }
+    if (-not $lock) {
+        Write-SyncLogOnce -Key "LastFirewallLockMessage" -Message "No qBittorrent firewall lock rules; firewall-lock.ps1 has not been run."
+        return
+    }
+    $allowed = @($lock.AllowedAddresses) -join ", "
+    if (@($lock.UnallowedAddresses).Count) {
+        Write-SyncLogOnce -Key "LastFirewallLockMessage" -Level "WARN" -Message "The $($lock.InterfaceAlias) adapter now has $(@($lock.UnallowedAddresses) -join ', '), which the qBittorrent firewall lock does not allow (it allows $allowed), so qBittorrent cannot use it. Run firewall-lock.ps1 again as administrator."
+    }
+    elseif ($lock.Disabled) {
+        Write-SyncLogOnce -Key "LastFirewallLockMessage" -Level "WARN" -Message "$($lock.Disabled) of the $($lock.Rules) qBittorrent firewall lock rules are disabled, so the lock is incomplete."
+    }
+    else {
+        Write-SyncLogOnce -Key "LastFirewallLockMessage" -Message "qBittorrent firewall lock: $($lock.Rules) rules limit qBittorrent to $allowed on $($lock.InterfaceAlias)."
     }
 }
 
@@ -789,6 +817,7 @@ try {
         Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "This process is not elevated, so Proton service restarts and winnat restarts will be skipped. Re-run install-task.ps1 so the task runs with highest privileges."
     }
     Update-WatcherStatus -State "starting"
+    Update-FirewallLockState
 
     if (Clear-StaleDiagCapture -Config $script:Config) {
         Write-SyncLog -LogPath $script:Config.LogPath -Message "Stopped a packet capture left running by an earlier watcher."

@@ -31,6 +31,18 @@ A working qBittorrent finds DHT nodes within seconds, even right after a port ch
 
 Restarts are at least `QBT_RESTART_COOLDOWN_SECONDS` (default 1800) apart. After two restarts in a row that do not bring DHT back, the watcher stops restarting qBittorrent and logs an error until DHT works again. While it is handling a stalled qBittorrent, the watcher does not restart Proton VPN for a firewalled qBittorrent, because a reconnect only recreates the adapter again. Set `QBT_AUTO_RESTART=false` to only log the stall. Nothing happens when DHT is turned off in qBittorrent.
 
+## Locking qBittorrent to the VPN (firewall)
+
+qBittorrent's *Network interface* setting binds its torrent traffic to the `ProtonVPN` adapter, and when that adapter is gone qBittorrent has nothing to send from. Its other web traffic (RSS feeds, adding torrents from a URL, search, update checks) is not bound, and if qBittorrent is not on Proton's split-tunnel list that traffic takes the normal route. `firewall-lock.ps1` adds Windows Firewall rules so nothing from qBittorrent can leave except through the tunnel:
+
+```powershell
+.\firewall-lock.ps1
+```
+
+Run it from an elevated PowerShell while Proton VPN is connected. For each qBittorrent executable (the one serving `QBT_URL`, plus any other running qBittorrent, such as the diagnostic instance) it adds three block rules, outbound, inbound UDP and inbound TCP, covering every local address except the adapter's current addresses and loopback. Inbound TCP to the Web UI ports in `QBT_URL` and `DIAG_QBT_URL` is left alone. A block rule beats any allow rule, so the lock holds even if qBittorrent's binding is reset. Before touching qBittorrent, the script puts the same rule on a copy of `curl.exe` and checks that it blocks the default route but not the tunnel; if not, it changes nothing.
+
+Because it allows only the adapter's own addresses, the lock fails closed: if Proton ever gives the adapter a different address, qBittorrent is cut off until you run `firewall-lock.ps1` again. The watcher checks this whenever the adapter changes and logs a warning, and `status.ps1` shows the lock as `FirewallLock`. With the lock on and qBittorrent off Proton's split-tunnel list, RSS feeds and URL downloads stop working. Remove the lock with `.\firewall-lock.ps1 -Remove`; `uninstall-task.ps1` leaves it in place.
+
 ## Diagnostics
 
 The cause of the stuck qBittorrent is not known yet, so the watcher records what happens around it. Each capture is a folder under `%LOCALAPPDATA%\sync-ports\diag` named after its time and kind; the newest `DIAG_KEEP` (default 10) are kept. Folders with any other name are left alone.

@@ -68,6 +68,23 @@ function Get-StatusField {
     return $null
 }
 
+$firewallLock = "none (firewall-lock.ps1 has not been run)"
+try {
+    $lock = Get-QbtFirewallLockState
+    if ($lock) {
+        $firewallLock = "$($lock.Rules) rules allow only $(@($lock.AllowedAddresses) -join ', ') on $($lock.InterfaceAlias)"
+        if (@($lock.UnallowedAddresses).Count) {
+            $firewallLock = "BLOCKING $(@($lock.UnallowedAddresses) -join ', ') (the adapter's new address); run firewall-lock.ps1 again. $firewallLock"
+        }
+        elseif ($lock.Disabled) {
+            $firewallLock += "; $($lock.Disabled) disabled"
+        }
+    }
+}
+catch {
+    $firewallLock = "unknown ($($_.Exception.Message))"
+}
+
 [pscustomobject]@{
     EffectiveState = $effectiveState
     TaskState = $taskState
@@ -85,6 +102,7 @@ function Get-StatusField {
     LastAppliedPort = Get-StatusField -Name "lastAppliedPort"
     PendingPort = Get-StatusField -Name "pendingPort"
     BindAddress = Get-StatusField -Name "bindAddress"
+    FirewallLock = $firewallLock
     BindFailedPort = Get-StatusField -Name "bindFailedPort"
     LastPortReservation = Get-StatusField -Name "lastPortReservation"
     BindRepairCount = Get-StatusField -Name "bindRepairCount"
