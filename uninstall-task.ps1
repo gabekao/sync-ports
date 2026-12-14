@@ -20,6 +20,17 @@ else {
     Write-Host 'Sync Ports task is not installed.'
 }
 
+# Stopping the task ends the watcher without cleanup; stop a packet capture it may have been running.
+. "$PSScriptRoot\diagnostics.ps1"
+try {
+    if (Clear-StaleDiagCapture -Config (Get-SyncConfig -ScriptRoot $PSScriptRoot)) {
+        Write-Host 'Stopped a packet capture the watcher had running.'
+    }
+}
+catch {
+    # No usable configuration; nothing was captured.
+}
+
 $launchTaskName = 'SyncPorts-Launch-qBittorrent'
 if (Get-ScheduledTask -TaskName $launchTaskName -ErrorAction SilentlyContinue) {
     # Not stopped first: its running instance is qBittorrent itself. Removing the task leaves it running.

@@ -70,13 +70,16 @@ Write-Host "Executable: $powerShellExe"
 
 # The watcher runs this task to start qBittorrent again, unelevated, after restarting a wedged qBittorrent.
 $configuredAppPath = ""
+$qbtUrl = ""
 try {
-    $configuredAppPath = (Get-SyncConfig -ScriptRoot $PSScriptRoot).QbtAppPath
+    $installConfig = Get-SyncConfig -ScriptRoot $PSScriptRoot
+    $configuredAppPath = $installConfig.QbtAppPath
+    $qbtUrl = $installConfig.QbtUrl
 }
 catch {
     # No usable .env yet; detect qBittorrent instead.
 }
-$qbtAppPath = Resolve-QbtAppPath -ConfiguredPath $configuredAppPath
+$qbtAppPath = Resolve-QbtAppPath -ConfiguredPath $configuredAppPath -QbtUrl $qbtUrl
 if ($qbtAppPath -and (Test-Path -LiteralPath $qbtAppPath)) {
     if (Register-QbtLaunchTask -AppPath $qbtAppPath -UserId $userId) {
         Write-Host "Scheduled task 'SyncPorts-Launch-qBittorrent' registered to relaunch '$qbtAppPath'."

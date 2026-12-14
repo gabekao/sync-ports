@@ -110,6 +110,18 @@ function Get-SyncConfig {
     $qbtAutoRestart = Resolve-BoolValue -Name "QBT_AUTO_RESTART" -Default $true
     $qbtAppPath = ([string](Resolve-ConfigValue -Name "QBT_APP_PATH" -Default "")).Trim()
 
+    # Diagnostics captured when the Proton adapter changes and before a stalled qBittorrent is restarted.
+    $diagEnabled = Resolve-BoolValue -Name "DIAG_ENABLED" -Default $true
+    $diagReconnectCapture = Resolve-BoolValue -Name "DIAG_RECONNECT_CAPTURE" -Default $true
+    $diagDump = Resolve-BoolValue -Name "DIAG_DUMP" -Default $true
+    $diagWfpAudit = Resolve-BoolValue -Name "DIAG_WFP_AUDIT" -Default $false
+    $diagKeep = Resolve-IntValue -Name "DIAG_KEEP" -Default 10 -Minimum 1
+    $diagDir = Resolve-ConfigValue -Name "DIAG_DIR" -Default (Join-Path $env:LocalAppData "sync-ports\diag")
+    $diagExtraLogDirs = @(([string](Resolve-ConfigValue -Name "DIAG_EXTRA_LOG_DIRS" -Default "")) -split ";" |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    # Web UI of a second, diagnostic qBittorrent (localhost, no login), recorded next to the main one.
+    $diagQbtUrl = ([string](Resolve-ConfigValue -Name "DIAG_QBT_URL" -Default "")).Trim().TrimEnd("/")
+
     $qbtBindAddress = ([string](Resolve-ConfigValue -Name "QBT_BIND_ADDRESS" -Default "")).Trim()
     if ($qbtBindAddress) {
         $parsedAddress = $null
@@ -152,6 +164,14 @@ function Get-SyncConfig {
         QbtStallGraceSeconds = $qbtStallGraceSeconds
         QbtRestartCooldownSeconds = $qbtRestartCooldownSeconds
         QbtAppPath = $qbtAppPath
+        DiagEnabled = $diagEnabled
+        DiagReconnectCapture = $diagReconnectCapture
+        DiagDump = $diagDump
+        DiagWfpAudit = $diagWfpAudit
+        DiagKeep = $diagKeep
+        DiagDir = $diagDir
+        DiagExtraLogDirs = $diagExtraLogDirs
+        DiagQbtUrl = $diagQbtUrl
     }
 }
 
@@ -660,29 +680,44 @@ function Stop-FileChangeWatcher {
     }
 }
 
-function Wait-FileChange {
-    # Blocks until a Start-FileChangeWatcher event arrives or the timeout passes. Returns $true on a change.
+function Test-SyncEventSource {
+    # Whether an event belongs to one of the sources: the source itself or "<source>.<event>".
+    param(
+        $SyncEvent,
+        [string[]]$Sources
+    )
+
+    foreach ($source in $Sources) {
+        if ($SyncEvent.SourceIdentifier -eq $source -or $SyncEvent.SourceIdentifier -like "$source.*") {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Wait-SyncEvent {
+    # Blocks until an event from one of the sources arrives or the timeout passes. Returns the distinct
+    # SourceIdentifiers received (none on a timeout) and removes those events. Other events are dropped.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$SourceIdentifier,
+        [string[]]$Sources,
         [double]$TimeoutSeconds = 0,
-        # Pause after the first event so a burst of writes is handled by one read.
+        # Pause after the first event so a burst (log writes, address changes) is handled once.
         [int]$SettleMilliseconds = 200
     )
 
-    $pattern = "$SourceIdentifier.*"
     $deadline = (Get-Date).AddSeconds([math]::Max(0, $TimeoutSeconds))
-    while (-not @(Get-Event -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like $pattern }).Count) {
+    while (-not @(Get-Event -ErrorAction SilentlyContinue | Where-Object { Test-SyncEventSource -SyncEvent $_ -Sources $Sources }).Count) {
         $remaining = ($deadline - (Get-Date)).TotalSeconds
         if ($remaining -le 0) {
-            return $false
+            return @()
         }
         $nextEvent = Wait-Event -Timeout ([int][math]::Ceiling($remaining))
         if (-not $nextEvent) {
-            return $false
+            return @()
         }
-        if ($nextEvent.SourceIdentifier -notlike $pattern) {
+        if (-not (Test-SyncEventSource -SyncEvent $nextEvent -Sources $Sources)) {
             # Not ours; drop it so it cannot wake this loop again.
             $nextEvent | Remove-Event -ErrorAction SilentlyContinue
         }
@@ -691,8 +726,22 @@ function Wait-FileChange {
     if ($SettleMilliseconds -gt 0) {
         Start-Sleep -Milliseconds $SettleMilliseconds
     }
-    Get-Event -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like $pattern } | Remove-Event -ErrorAction SilentlyContinue
-    return $true
+    $received = @(Get-Event -ErrorAction SilentlyContinue | Where-Object { Test-SyncEventSource -SyncEvent $_ -Sources $Sources })
+    $received | Remove-Event -ErrorAction SilentlyContinue
+    return @($received | ForEach-Object { $_.SourceIdentifier } | Select-Object -Unique)
+}
+
+function Wait-FileChange {
+    # Blocks until a Start-FileChangeWatcher event arrives or the timeout passes. Returns $true on a change.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceIdentifier,
+        [double]$TimeoutSeconds = 0,
+        [int]$SettleMilliseconds = 200
+    )
+
+    return (@(Wait-SyncEvent -Sources @($SourceIdentifier) -TimeoutSeconds $TimeoutSeconds -SettleMilliseconds $SettleMilliseconds).Count -gt 0)
 }
 
 function Get-QbtWebRequestParams {
@@ -920,6 +969,7 @@ function Wait-QbtListening {
 function Resolve-QbtBindAddress {
     # The IPv4 address qBittorrent listens on: QBT_BIND_ADDRESS, else qBittorrent's bound address, else the
     # address of its bound adapter (e.g. ProtonVPN), else 0.0.0.0 when it listens on every interface.
+    # "All IPv4 addresses" (0.0.0.0) on a bound adapter resolves to that adapter's address.
     # Returns $null when it is bound to an adapter without an IPv4 address (VPN down).
     [CmdletBinding()]
     param(
@@ -940,7 +990,8 @@ function Resolve-QbtBindAddress {
         $address = "$($Preferences.current_interface_address)".Trim()
         $parsed = $null
         if ($address -and [System.Net.IPAddress]::TryParse($address, [ref]$parsed) -and
-            $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+            -not $parsed.Equals([System.Net.IPAddress]::Any)) {
             return $address
         }
     }
@@ -1167,7 +1218,39 @@ function Test-DhtReachable {
 }
 
 function Get-QbtProcess {
-    return @(Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "qbittorrent" })
+    # qBittorrent processes. With -AppPath, only those started from that executable, so a second instance (such
+    # as a diagnostic build in its own folder) is never mistaken for the one the watcher manages.
+    param([string]$AppPath)
+
+    $processes = @(Get-Process -Name "qbittorrent" -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "qbittorrent" })
+    if ($AppPath) {
+        $processes = @($processes | Where-Object { $_.Path -and [string]::Equals([string]$_.Path, $AppPath, [System.StringComparison]::OrdinalIgnoreCase) })
+    }
+    return $processes
+}
+
+function Get-QbtWebUiProcess {
+    # The qBittorrent listening on the Web UI port in QBT_URL: the one the watcher manages.
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$QbtUrl
+    )
+
+    $port = 0
+    try {
+        $port = ([uri]$QbtUrl).Port
+    }
+    catch {
+        return $null
+    }
+    $owners = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | ForEach-Object { $_.OwningProcess } | Select-Object -Unique)
+    foreach ($owner in $owners) {
+        $process = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        if ($process -and $process.Name -eq "qbittorrent") {
+            return $process
+        }
+    }
+    return $null
 }
 
 function Stop-QbtProcess {
@@ -1176,20 +1259,30 @@ function Stop-QbtProcess {
 }
 
 function Resolve-QbtAppPath {
-    # QBT_APP_PATH, else the running qBittorrent's executable, else the default install location.
-    param([string]$ConfiguredPath)
+    # The executable of the qBittorrent the watcher manages: QBT_APP_PATH, else the process serving the Web UI,
+    # else the default install location, else any running qBittorrent.
+    param(
+        [string]$ConfiguredPath,
+        [string]$QbtUrl
+    )
 
     if ($ConfiguredPath) {
         return $ConfiguredPath
     }
-    $running = @(Get-QbtProcess | Where-Object { $_.Path }) | Select-Object -First 1
-    if ($running) {
-        return [string]$running.Path
+    if ($QbtUrl) {
+        $webUi = Get-QbtWebUiProcess -QbtUrl $QbtUrl
+        if ($webUi -and $webUi.Path) {
+            return [string]$webUi.Path
+        }
     }
     foreach ($candidate in @("$env:ProgramFiles\qBittorrent\qbittorrent.exe", "${env:ProgramFiles(x86)}\qBittorrent\qbittorrent.exe")) {
         if ($candidate -and (Test-Path -LiteralPath $candidate)) {
             return $candidate
         }
+    }
+    $running = @(Get-QbtProcess | Where-Object { $_.Path }) | Select-Object -First 1
+    if ($running) {
+        return [string]$running.Path
     }
     return $null
 }
@@ -1307,19 +1400,22 @@ function Restart-Qbittorrent {
         $Config,
         $Session,
         [int]$ShutdownTimeoutSeconds = 45,
-        [int]$StartTimeoutSeconds = 90
+        [int]$StartTimeoutSeconds = 90,
+        # Run with the hung processes just before they are force-closed, e.g. to dump them.
+        [scriptblock]$BeforeForceClose
     )
 
     $logPath = $Config.LogPath
     $result = [pscustomobject]@{ Success = $false; Forced = $false; LaunchMethod = $null; Session = $null; Message = $null }
 
-    $appPath = Resolve-QbtAppPath -ConfiguredPath $Config.QbtAppPath
+    # Only the qBittorrent the watcher manages; a second instance from another folder is left alone.
+    $appPath = Resolve-QbtAppPath -ConfiguredPath $Config.QbtAppPath -QbtUrl $Config.QbtUrl
     if (-not $appPath -or -not (Test-Path -LiteralPath $appPath)) {
         $result.Message = "qBittorrent's executable was not found ('$appPath'); set QBT_APP_PATH."
         return $result
     }
 
-    if (@(Get-QbtProcess).Count) {
+    if (@(Get-QbtProcess -AppPath $appPath).Count) {
         if ($Session) {
             try {
                 Invoke-QbtShutdown -QbtUrl $Config.QbtUrl -Session $Session
@@ -1328,19 +1424,27 @@ function Restart-Qbittorrent {
                 Write-SyncLog -LogPath $logPath -Level "WARN" -Message "qBittorrent did not accept the shutdown request: $($_.Exception.Message)"
             }
         }
-        for ($i = 0; $i -lt $ShutdownTimeoutSeconds -and @(Get-QbtProcess).Count; $i++) {
+        for ($i = 0; $i -lt $ShutdownTimeoutSeconds -and @(Get-QbtProcess -AppPath $appPath).Count; $i++) {
             Start-Sleep -Seconds 1
         }
 
-        $remaining = @(Get-QbtProcess)
+        $remaining = @(Get-QbtProcess -AppPath $appPath)
         if ($remaining.Count) {
             $result.Forced = $true
             Write-SyncLog -LogPath $logPath -Level "WARN" -Message "qBittorrent did not exit within ${ShutdownTimeoutSeconds}s of the shutdown request; force-closing it."
+            if ($BeforeForceClose) {
+                try {
+                    & $BeforeForceClose $remaining
+                }
+                catch {
+                    Write-SyncLog -LogPath $logPath -Level "WARN" -Message "Capturing the hung qBittorrent failed: $($_.Exception.Message)"
+                }
+            }
             Stop-QbtProcess -Process $remaining
-            for ($i = 0; $i -lt 15 -and @(Get-QbtProcess).Count; $i++) {
+            for ($i = 0; $i -lt 15 -and @(Get-QbtProcess -AppPath $appPath).Count; $i++) {
                 Start-Sleep -Seconds 1
             }
-            if (@(Get-QbtProcess).Count) {
+            if (@(Get-QbtProcess -AppPath $appPath).Count) {
                 $result.Message = "qBittorrent could not be closed, so it was not restarted."
                 return $result
             }
@@ -1349,7 +1453,7 @@ function Restart-Qbittorrent {
 
     $result.LaunchMethod = Start-QbtAsUser -AppPath $appPath
     $newSession = Wait-QbtWebUi -Config $Config -TimeoutSeconds $StartTimeoutSeconds
-    if (-not $newSession -and $result.LaunchMethod -eq "task" -and -not @(Get-QbtProcess).Count) {
+    if (-not $newSession -and $result.LaunchMethod -eq "task" -and -not @(Get-QbtProcess -AppPath $appPath).Count) {
         # The launch task did not start it; let the desktop shell try.
         $result.LaunchMethod = Start-QbtAsUser -AppPath $appPath -SkipTask
         $newSession = Wait-QbtWebUi -Config $Config -TimeoutSeconds $StartTimeoutSeconds

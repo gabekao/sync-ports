@@ -31,6 +31,25 @@ A working qBittorrent finds DHT nodes within seconds, even right after a port ch
 
 Restarts are at least `QBT_RESTART_COOLDOWN_SECONDS` (default 1800) apart. After two restarts in a row that do not bring DHT back, the watcher stops restarting qBittorrent and logs an error until DHT works again. While it is handling a stalled qBittorrent, the watcher does not restart Proton VPN for a firewalled qBittorrent, because a reconnect only recreates the adapter again. Set `QBT_AUTO_RESTART=false` to only log the stall. Nothing happens when DHT is turned off in qBittorrent.
 
+## Diagnostics
+
+The cause of the stuck qBittorrent is not known yet, so the watcher records what happens around it. Each capture is a folder under `%LOCALAPPDATA%\sync-ports\diag` named after its time and kind; the newest `DIAG_KEEP` (default 10) are kept. Folders with any other name are left alone.
+
+- **Reconnect capture.** When Windows reports that the `ProtonVPN` adapter changed (or, as a fallback, when Proton's forwarded port changes), the watcher captures packets for 3 minutes after the adapter settles: UDP through the tunnel and anything on qBittorrent's port, at the network adapters. It also writes `timeline.csv` with qBittorrent's DHT nodes, connection status and external IP every 5 seconds, before/after snapshots, and copies of Proton's and qBittorrent's logs (Proton's rotate within hours). If qBittorrent's DHT recovered, the packet capture is deleted and the rest kept.
+- **Stall capture.** Before restarting a stuck qBittorrent, the watcher captures packets on its port across the whole network stack (so dropped packets show where they were dropped) while it turns DHT off and on, writes snapshots of qBittorrent's sockets, threads, the adapter and routes, dumps the stuck process, and copies the logs. If turning DHT off and on brought it back, qBittorrent is not restarted. If qBittorrent's shutdown then hangs, the hung process is dumped too before it is force-closed.
+
+Packet captures use the built-in `pktmon` and need administrator rights, which the scheduled task has; the watcher tests `pktmon` at startup and logs the result. They are saved as `.etl` and converted to `.pcapng` for Wireshark, plus `*-drops.pcapng` and pktmon's counters with drop reasons. A capture is skipped if `pktmon` has filters Sync Ports did not add. Dumps leave out memory-mapped torrent data, but still hold the Web UI login and other private data: keep them private, and share them only with a developer who asks.
+
+Settings: `DIAG_ENABLED` (default `true`), `DIAG_RECONNECT_CAPTURE` (default `true`), `DIAG_DUMP` (default `true`), `DIAG_KEEP` (default 10), `DIAG_DIR`, `DIAG_EXTRA_LOG_DIRS` (semicolon-separated folders whose recent files are copied too, such as a diagnostic qBittorrent build's `diag` folder), `DIAG_QBT_URL` (the Web UI of a diagnostic qBittorrent, below) and `DIAG_WFP_AUDIT` (default `false`; when `true`, Windows Filtering Platform packet-drop auditing is turned on during a stall capture and restored afterwards, and qBittorrent's drop events from the Security log are saved).
+
+### Diagnostic qBittorrent instance
+
+To compare against the main client, a second qBittorrent can run alongside it: the diagnostic 5.3.1 build from the `diag-5.3.1` branch of [gabekao/qBittorrent](https://github.com/gabekao/qBittorrent/tree/diag-5.3.1) (see its `DIAG-BUILD.md`), which logs libtorrent's DHT traffic, network errors, counters and shutdown steps to `profile\qBittorrent\data\diag`. It reports the same version as the official 5.3.1. Run it in portable mode from its own folder, bound to the `ProtonVPN` adapter on a port Proton does not forward, with UPnP, local peer discovery, RSS, update checks and GeoIP lookups off, and its Web UI on `127.0.0.1:8081`. Keeping it off Proton's split-tunnel list also shows whether Proton's per-app handling matters.
+
+With `DIAG_QBT_URL=http://127.0.0.1:8081` and its `diag` folder in `DIAG_EXTRA_LOG_DIRS`, the watcher records its DHT nodes and status next to the main client's in every timeline and snapshot and copies its logs. The watcher only ever restarts, dumps or captures the qBittorrent serving the Web UI at `QBT_URL` (or `QBT_APP_PATH`); a qBittorrent started from another folder is left alone.
+
+To remove it: close it, delete its folder and anything you set up to start it, and remove the two `DIAG_` lines from `.env`.
+
 ## Setup on another Windows PC
 
 1. Install Proton VPN and qBittorrent. Sign in to Proton VPN, enable port forwarding and auto-connect, and connect to a server that supports port forwarding. Keep the Proton VPN app running during setup.

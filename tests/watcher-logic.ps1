@@ -3,6 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 . (Join-Path $repoRoot 'sync-common.ps1')
+. (Join-Path $repoRoot 'diagnostics.ps1')
 
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('sync-ports-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
@@ -305,7 +306,8 @@ Start Port    End Port
 
     # --- Watcher stall detection (functions loaded from watch-port.ps1) ------------------------------
     $watcherAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'watch-port.ps1'), [ref]$null, [ref]$null)
-    $wanted = @('Write-SyncLogOnce', 'Request-LivenessCheck', 'Update-QbtStall', 'Invoke-QbtRestart', 'Get-ReconnectReason')
+    $wanted = @('Format-StatusTime', 'Write-SyncLogOnce', 'Request-LivenessCheck', 'Update-QbtStall', 'Invoke-QbtRestart', 'Get-ReconnectReason',
+        'Update-AdapterState', 'Start-ReconnectDiag', 'Update-ReconnectDiag', 'Complete-ReconnectDiag')
     $watcherFunctions = $watcherAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)
     Assert-True (@($watcherFunctions).Count -eq $wanted.Count) 'finds the stall functions in watch-port.ps1'
     $watcherFunctionsPath = Join-Path $testRoot 'watcher-functions.ps1'
@@ -315,20 +317,27 @@ Start Port    End Port
     function Update-WatcherStatus { param($State, [switch]$HeartbeatOnly) }
     $global:SyncPortsTestDhtEnabled = $true
     $global:SyncPortsTestProbe = $true
+    $global:SyncPortsTestPrefsExtra = @{}
     function Get-QbtPreferences {
         param($QbtUrl, $Session)
-        return [pscustomobject]@{ listen_port = 45000; dht = $global:SyncPortsTestDhtEnabled; dht_bootstrap_nodes = 'dht.libtorrent.org:25401' }
+        $prefs = [ordered]@{ listen_port = 45000; dht = $global:SyncPortsTestDhtEnabled; dht_bootstrap_nodes = 'dht.libtorrent.org:25401' }
+        foreach ($key in $global:SyncPortsTestPrefsExtra.Keys) { $prefs[$key] = $global:SyncPortsTestPrefsExtra[$key] }
+        return [pscustomobject]$prefs
     }
     function Test-DhtReachable {
         param($BindAddress, $Nodes, $TimeoutMilliseconds)
         $global:SyncPortsTestCalls.Add("probe $BindAddress $(@($Nodes)[0].Host)")
         return [pscustomobject]@{ Reachable = $global:SyncPortsTestProbe; Sent = 1; Error = $null }
     }
-    function Restart-Qbittorrent { param($Config, $Session) $global:SyncPortsTestCalls.Add('restart qbittorrent'); return [pscustomobject]@{ Success = $true; Forced = $true; LaunchMethod = 'task'; Session = 'S2'; Message = $null } }
+    $global:SyncPortsTestHangHook = $null
+    function Restart-Qbittorrent { param($Config, $Session, $BeforeForceClose) $global:SyncPortsTestHangHook = $BeforeForceClose; $global:SyncPortsTestCalls.Add('restart qbittorrent'); return [pscustomobject]@{ Success = $true; Forced = $true; LaunchMethod = 'task'; Session = 'S2'; Message = $null } }
+    $global:SyncPortsTestDhtAfterDiag = 0
+    function Get-QbtTransferInfo { param($QbtUrl, $Session) return [pscustomobject]@{ connection_status = 'firewalled'; dht_nodes = $global:SyncPortsTestDhtAfterDiag } }
 
     $script:Config = [pscustomobject]@{
         QbtUrl = 'http://localhost:8080'; LogPath = $log; QbtBindAddress = '10.2.0.2'; QbtAutoRestart = $true
         QbtStallGraceSeconds = 180; QbtRestartCooldownSeconds = 1800; FirewallGraceSeconds = 180
+        DiagEnabled = $false; DiagReconnectCapture = $true; DiagDump = $true; DiagDir = (Join-Path $testRoot 'diag'); DiagKeep = 5
     }
     function Reset-StallState {
         param($DhtNodes = 0, [string]$Status = 'firewalled', [string]$ProtonState = 'active', $StallAgeSeconds = $null)
@@ -419,6 +428,124 @@ Start Port    End Port
     Assert-Calls @() 'QBT_AUTO_RESTART=false only logs the stall'
     $script:Config.QbtAutoRestart = $true
 
+    # Diagnostics before the restart.
+    $script:ReconnectDiag = $null
+    $script:AdapterAlias = 'ProtonVPN'
+    $script:AdapterState = $null
+    $script:HangDiagFolder = $null
+    $stallFolder = Join-Path $testRoot 'stall-capture'
+    New-Item -ItemType Directory -Path $stallFolder -Force | Out-Null
+    function Invoke-StallDiagnostics {
+        param($Config, $Session, $ListenPort, $AdapterAlias, $Extra, $CaptureSeconds)
+        $global:SyncPortsTestCalls.Add("diagnostics $ListenPort")
+        return $stallFolder
+    }
+    $script:Config.DiagEnabled = $true
+    Reset-StallState -StallAgeSeconds 300
+    $global:SyncPortsTestDhtAfterDiag = 0
+    Update-QbtStall -Session 'S'
+    Assert-Calls @('probe 10.2.0.2 dht.libtorrent.org', 'diagnostics 45000', 'restart qbittorrent') 'captures diagnostics before restarting a stalled qBittorrent'
+    Assert-True ($null -ne $global:SyncPortsTestHangHook -and $script:HangDiagFolder -eq $stallFolder) 'gives the restart a hook that dumps a hung shutdown into the capture folder'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $stallFolder 'notes.txt') -Raw) -match 'restarted via task') 'notes the restart in the capture folder'
+
+    Reset-StallState -StallAgeSeconds 300
+    $global:SyncPortsTestDhtAfterDiag = 12
+    Update-QbtStall -Session 'S'
+    Assert-Calls @('probe 10.2.0.2 dht.libtorrent.org', 'diagnostics 45000') 'does not restart qBittorrent when restarting DHT during the capture brought it back'
+    Assert-True ($null -eq $script:DhtStallSinceAt -and $script:QbtRestartCount -eq 0) 'clears the stall when DHT came back'
+    $global:SyncPortsTestDhtAfterDiag = 0
+
+    Reset-StallState -StallAgeSeconds 300
+    function Invoke-StallDiagnostics { param($Config, $Session, $ListenPort, $AdapterAlias, $Extra, $CaptureSeconds) throw 'pktmon exploded' }
+    Update-QbtStall -Session 'S'
+    Assert-Calls @('probe 10.2.0.2 dht.libtorrent.org', 'restart qbittorrent') 'still restarts qBittorrent when capturing diagnostics fails'
+    Assert-True ($null -eq $global:SyncPortsTestHangHook) 'no hang hook without a capture folder'
+    $script:Config.DiagEnabled = $false
+
+    # --- Reconnect capture ----------------------------------------------------------------------------
+    $script:Config.DiagEnabled = $true
+    $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $true; IPv4 = '10.2.0.2'; Signature = 'Up|if36|fe80::1' }
+    function Get-ProtonAdapterState { param($Alias) return $global:SyncPortsTestAdapter }
+    function Start-DiagPacketCapture {
+        param($Config, $Folder, $Name, $Filters, $Components, $FileSizeMB)
+        $described = @($Filters | ForEach-Object { (@($_.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$($_.Value)" })) -join '+' }) -join ','
+        $global:SyncPortsTestCalls.Add("capture $Name $Components $described")
+        Set-Content -LiteralPath (Join-Path $Folder "$Name.etl") -Value 'etl'
+        return [pscustomobject]@{ Started = $true; Folder = $Folder; Name = $Name; EtlPath = (Join-Path $Folder "$Name.etl"); Message = $null }
+    }
+    function Stop-DiagPacketCapture { param($Config, $Capture) $global:SyncPortsTestCalls.Add("stop $($Capture.Name)"); return 'stopped' }
+    function Save-DiagSnapshot { param($Folder, $Name, $Config, $Session, $AdapterAlias, $Extra) $global:SyncPortsTestCalls.Add("snapshot $Name") }
+    function Copy-DiagLogs { param($Folder, $Config) $global:SyncPortsTestCalls.Add('copy logs') }
+    $global:SyncPortsTestSampleDht = 0
+    function Add-DiagTimelineSample { param($Folder, $Config, $Session, $AdapterState, $ProtonPortStatus) $global:SyncPortsTestCalls.Add('sample'); return [pscustomobject]@{ dht_nodes = $global:SyncPortsTestSampleDht } }
+    function Get-QbtSession { return 'S' }
+
+    Reset-StallState
+    $script:AdapterState = $null
+    Update-AdapterState
+    Assert-True ($null -eq $script:ReconnectDiag -and $global:SyncPortsTestCalls.Count -eq 0) 'the first adapter reading only records it'
+    $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $false; IPv4 = $null; Signature = 'missing' }
+    Update-AdapterState
+    Assert-True ($null -ne $script:ReconnectDiag) 'an adapter change starts a reconnect capture'
+    Assert-Calls @('capture reconnect nics IP=10.2.0.2+Protocol=UDP,Port=45000', 'snapshot 1-start') 'captures tunnel UDP and qBittorrent''s port at the adapters'
+    $script:ReconnectDiag.EndAt = (Get-Date).AddSeconds(5)
+    $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $true; IPv4 = '10.2.0.2'; Signature = 'Up|if37|fe80::2' }
+    $global:SyncPortsTestCalls.Clear()
+    Update-AdapterState
+    Assert-True ($script:ReconnectDiag.EndAt -gt (Get-Date).AddSeconds(170) -and $global:SyncPortsTestCalls.Count -eq 0) 'a further change extends the running capture instead of starting another'
+    $reconnectFolder = $script:ReconnectDiag.Folder
+    Update-ReconnectDiag
+    Assert-Calls @('sample') 'samples the timeline while capturing'
+    $global:SyncPortsTestCalls.Clear()
+    $script:ReconnectDiag.EndAt = (Get-Date).AddSeconds(-1)
+    $script:ReconnectDiag.NextSampleAt = (Get-Date).AddSeconds(-1)
+    $global:SyncPortsTestSampleDht = 30
+    Update-ReconnectDiag
+    Assert-Calls @('sample', 'stop reconnect', 'snapshot 2-end', 'copy logs') 'finishes the capture when the window ends'
+    Assert-True ($null -eq $script:ReconnectDiag -and -not (Test-Path (Join-Path $reconnectFolder 'reconnect.etl'))) 'deletes the packet capture when qBittorrent recovered'
+
+    $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $true; IPv4 = '10.2.0.2'; Signature = 'Up|if38|fe80::3' }
+    Update-AdapterState
+    $reconnectFolder = $script:ReconnectDiag.Folder
+    $global:SyncPortsTestSampleDht = 0
+    $script:ReconnectDiag.EndAt = (Get-Date).AddSeconds(-1)
+    $script:ReconnectDiag.NextSampleAt = (Get-Date).AddSeconds(-1)
+    Update-ReconnectDiag
+    Assert-True ((Test-Path (Join-Path $reconnectFolder 'reconnect.etl')) -and (Get-Content -LiteralPath (Join-Path $reconnectFolder 'notes.txt') -Raw) -match 'did not recover') 'keeps the packet capture when qBittorrent did not recover'
+
+    $script:ReconnectDiag = $null
+    $global:SyncPortsTestCalls.Clear()
+    $script:Config.DiagReconnectCapture = $false
+    $global:SyncPortsTestAdapter = [pscustomobject]@{ Present = $true; IPv4 = '10.2.0.2'; Signature = 'Up|if39|fe80::4' }
+    Update-AdapterState
+    Assert-True ($null -eq $script:ReconnectDiag -and $global:SyncPortsTestCalls.Count -eq 0) 'DIAG_RECONNECT_CAPTURE=false only logs adapter changes'
+    $script:Config.DiagReconnectCapture = $true
+    $script:Config.DiagEnabled = $false
+
+    # Bound to an adapter whose address is unknown: never check DHT from the default route, which bypasses the VPN.
+    Reset-StallState -StallAgeSeconds 300
+    $script:Config.QbtBindAddress = ''
+    $global:SyncPortsTestPrefsExtra = @{ current_network_interface = 'iftype53_99999'; current_interface_name = 'SyncPortsTestNoSuchAdapter'; current_interface_address = '0.0.0.0' }
+    Update-QbtStall -Session 'S'
+    Assert-Calls @() 'does not check DHT outside the tunnel when the bound adapter has no known address'
+    # Any interface: qBittorrent itself uses the default route, so that is the right place to check from.
+    Reset-StallState -StallAgeSeconds 300
+    $global:SyncPortsTestPrefsExtra = @{ current_network_interface = ''; current_interface_name = ''; current_interface_address = '' }
+    Update-QbtStall -Session 'S'
+    Assert-Calls @('probe  dht.libtorrent.org', 'restart qbittorrent') 'checks DHT from the default route when qBittorrent uses any interface'
+    $global:SyncPortsTestPrefsExtra = @{}
+    $script:Config.QbtBindAddress = '10.2.0.2'
+
+    # --- Resolve-QbtBindAddress -----------------------------------------------------------------------
+    $noOverride = [pscustomobject]@{ QbtBindAddress = '' }
+    $loopbackAlias = (Get-NetIPAddress -IPAddress 127.0.0.1 -AddressFamily IPv4 | Select-Object -First 1).InterfaceAlias
+    $resolved = Resolve-QbtBindAddress -Config $noOverride -Preferences ([pscustomobject]@{ current_network_interface = 'x'; current_interface_name = $loopbackAlias; current_interface_address = '0.0.0.0' })
+    Assert-True ($resolved -eq '127.0.0.1') '"All IPv4 addresses" on a bound adapter resolves to that adapter''s address'
+    $resolved = Resolve-QbtBindAddress -Config $noOverride -Preferences ([pscustomobject]@{ current_network_interface = 'x'; current_interface_name = $loopbackAlias; current_interface_address = '10.2.0.9' })
+    Assert-True ($resolved -eq '10.2.0.9') 'a specific bind address wins over the adapter'
+    $resolved = Resolve-QbtBindAddress -Config $noOverride -Preferences ([pscustomobject]@{ current_network_interface = ''; current_interface_name = ''; current_interface_address = '0.0.0.0' })
+    Assert-True ($resolved -eq '0.0.0.0') '"All IPv4 addresses" on any interface stays 0.0.0.0'
+
     # --- Proton log change events (real FileSystemWatcher) --------------------------------------------
     Remove-Item Function:\Start-Sleep
     $watchedLog = Join-Path $testRoot 'client-logs.txt'
@@ -447,6 +574,7 @@ Start Port    End Port
 
     # --- DHT bootstrap nodes and the DHT control probe (real loopback sockets) ------------------------
     . (Join-Path $repoRoot 'sync-common.ps1')
+    . (Join-Path $repoRoot 'diagnostics.ps1')
     $nodes = @(ConvertFrom-DhtBootstrapNodes -Value 'dht.libtorrent.org:25401, dht.transmissionbt.com:6881,, bad, x:99999, [2001:db8::1]:6881')
     Assert-True ($nodes.Count -eq 3 -and $nodes[0].Host -eq 'dht.libtorrent.org' -and $nodes[0].Port -eq 25401 -and $nodes[2].Host -eq '2001:db8::1') 'parses qBittorrent bootstrap nodes and skips malformed entries'
     Assert-True (@(ConvertFrom-DhtBootstrapNodes -Value '').Count -eq 4) 'falls back to the default bootstrap nodes'

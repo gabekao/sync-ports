@@ -6,8 +6,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 . "$PSScriptRoot\sync-common.ps1"
+. "$PSScriptRoot\diagnostics.ps1"
 
 $script:LogEventSource = "SyncPorts.ProtonLog"
+$script:NetChangeSource = "SyncPorts.NetChange"
 
 $script:Config = $null
 $script:LastAppliedPort = $null
@@ -48,6 +50,14 @@ $script:QbtRestartCount = 0
 $script:LastQbtRestartAt = $null
 $script:QbtRestartsWithoutRecovery = 0
 $script:LastStallMessage = $null
+
+$script:NetChangeRegistered = $false
+$script:AdapterAlias = "ProtonVPN"
+$script:AdapterState = $null
+# Proton's WireGuard tunnel address; replaced by the adapter's real address whenever it is seen.
+$script:LastTunnelAddress = "10.2.0.2"
+$script:ReconnectDiag = $null
+$script:HangDiagFolder = $null
 
 function Format-StatusTime {
     param($Time)
@@ -161,6 +171,146 @@ function Start-ProtonLogWatcher {
 function Stop-ProtonLogWatcher {
     Stop-FileChangeWatcher -Watcher $script:ProtonLogWatcher -SourceIdentifier $script:LogEventSource
     $script:ProtonLogWatcher = $null
+}
+
+function Start-NetChangeWatcher {
+    # Windows raises NetworkAddressChanged as soon as an adapter or address appears or goes away, which is how the
+    # watcher sees Proton recreate its adapter seconds before Proton's log is flushed.
+    try {
+        Register-ObjectEvent -InputObject ([System.Net.NetworkInformation.NetworkChange]) -EventName NetworkAddressChanged -SourceIdentifier $script:NetChangeSource | Out-Null
+        $script:NetChangeRegistered = $true
+    }
+    catch {
+        Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Cannot watch for network changes ($($_.Exception.Message)); reconnect captures start only when Proton's port changes."
+    }
+}
+
+function Stop-NetChangeWatcher {
+    if ($script:NetChangeRegistered) {
+        Unregister-Event -SourceIdentifier $script:NetChangeSource -ErrorAction SilentlyContinue
+        Get-Event -SourceIdentifier $script:NetChangeSource -ErrorAction SilentlyContinue | Remove-Event -ErrorAction SilentlyContinue
+        $script:NetChangeRegistered = $false
+    }
+}
+
+function Update-AdapterState {
+    $state = Get-ProtonAdapterState -Alias $script:AdapterAlias
+    if ($state.IPv4) {
+        $script:LastTunnelAddress = $state.IPv4
+    }
+    $previous = $script:AdapterState
+    $script:AdapterState = $state
+    if (-not $previous -or $previous.Signature -eq $state.Signature) {
+        return
+    }
+
+    Write-SyncLog -LogPath $script:Config.LogPath -Message "The $($script:AdapterAlias) adapter changed: $($previous.Signature) -> $($state.Signature)."
+    Request-LivenessCheck -InSeconds 2
+    if ($script:ReconnectDiag) {
+        # Proton takes the adapter down and up again; keep capturing until it has been stable for 3 minutes.
+        $limit = $script:ReconnectDiag.StartedAt.AddMinutes(10)
+        $until = (Get-Date).AddSeconds(180)
+        $script:ReconnectDiag.EndAt = $(if ($until -lt $limit) { $until } else { $limit })
+        Write-DiagNote -Folder $script:ReconnectDiag.Folder -Message "adapter changed again: $($state.Signature)"
+    }
+    elseif ($script:Config.DiagEnabled -and $script:Config.DiagReconnectCapture) {
+        Start-ReconnectDiag -Trigger "the $($script:AdapterAlias) adapter changed from '$($previous.Signature)' to '$($state.Signature)'"
+    }
+}
+
+function Start-ReconnectDiag {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Trigger,
+        [int[]]$Ports = @()
+    )
+
+    try {
+        $folder = New-DiagIncident -Config $script:Config -Kind "reconnect"
+        Write-DiagNote -Folder $folder -Message "started because $Trigger"
+
+        # Tunnel UDP (DHT and uTP on any port) plus qBittorrent's ports, at the network adapters only: one record
+        # per packet keeps 3 minutes of a busy session to a few hundred MB.
+        $filters = @(@{ Protocol = "UDP"; IP = $script:LastTunnelAddress })
+        $capturePorts = @(@($Ports) + @($script:LastAppliedPort) | Where-Object { $_ } | ForEach-Object { [int]$_ } | Select-Object -Unique)
+        foreach ($port in $capturePorts) {
+            $filters += @{ Port = $port }
+        }
+        $capture = Start-DiagPacketCapture -Config $script:Config -Folder $folder -Name "reconnect" -Filters $filters -Components "nics" -FileSizeMB 512
+        if (-not $capture.Started) {
+            Write-DiagNote -Folder $folder -Message "no packet capture: $($capture.Message)"
+        }
+
+        $now = Get-Date
+        $script:ReconnectDiag = @{
+            Folder = $folder
+            Capture = $capture
+            StartedAt = $now
+            EndAt = $now.AddSeconds(180)
+            NextSampleAt = $now
+            LastSample = $null
+        }
+        Save-DiagSnapshot -Folder $folder -Name "1-start" -Config $script:Config -Session $script:QbtSession -AdapterAlias $script:AdapterAlias -Extra @{
+            trigger = $Trigger
+            lastAppliedPort = $script:LastAppliedPort
+            protonPort = $(if ($script:LastPortStatus) { "$($script:LastPortStatus.State):$($script:LastPortStatus.Port)" } else { $null })
+            connectionStatus = $script:ConnectionStatus
+            dhtNodes = $script:DhtNodes
+        }
+        Write-SyncLog -LogPath $script:Config.LogPath -Message "Capturing qBittorrent and the $($script:AdapterAlias) adapter for 3 minutes because $Trigger. Folder: $folder"
+    }
+    catch {
+        Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Could not start the reconnect capture: $($_.Exception.Message)"
+    }
+}
+
+function Update-ReconnectDiag {
+    $diag = $script:ReconnectDiag
+    if (-not $diag) {
+        return
+    }
+    $now = Get-Date
+    if ($now -ge $diag.NextSampleAt) {
+        $diag.LastSample = Add-DiagTimelineSample -Folder $diag.Folder -Config $script:Config -Session (Get-QbtSession) -AdapterState $script:AdapterState -ProtonPortStatus $script:LastPortStatus
+        $diag.NextSampleAt = $now.AddSeconds(5)
+    }
+    if ($now -ge $diag.EndAt) {
+        Complete-ReconnectDiag
+    }
+}
+
+function Complete-ReconnectDiag {
+    # Ends the reconnect capture. When qBittorrent's DHT recovered, the packet capture is deleted to save space;
+    # the timeline, snapshots and logs are kept either way. -Keep keeps the packet capture regardless.
+    param([switch]$Keep)
+
+    $diag = $script:ReconnectDiag
+    if (-not $diag) {
+        return
+    }
+    $script:ReconnectDiag = $null
+    try {
+        $stopped = Stop-DiagPacketCapture -Config $script:Config -Capture $diag.Capture
+        if ($stopped) {
+            Write-DiagNote -Folder $diag.Folder -Message $stopped
+        }
+        Save-DiagSnapshot -Folder $diag.Folder -Name "2-end" -Config $script:Config -Session $script:QbtSession -AdapterAlias $script:AdapterAlias
+        Copy-DiagLogs -Folder $diag.Folder -Config $script:Config
+
+        $nodes = $(if ($diag.LastSample) { $diag.LastSample.dht_nodes -as [int] } else { $null })
+        if ($nodes -gt 0 -and -not $Keep) {
+            Get-ChildItem -LiteralPath $diag.Folder -File | Where-Object { $_.Extension -in @(".etl", ".pcapng") } | Remove-Item -Force -ErrorAction SilentlyContinue
+            $verdict = "qBittorrent recovered ($nodes DHT nodes); packet capture deleted."
+        }
+        else {
+            $verdict = "qBittorrent did not recover (DHT nodes: $nodes); everything kept."
+        }
+        Write-DiagNote -Folder $diag.Folder -Message $verdict
+        Write-SyncLog -LogPath $script:Config.LogPath -Message "Reconnect capture finished: $verdict Folder: $($diag.Folder)"
+    }
+    catch {
+        Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Finishing the reconnect capture failed: $($_.Exception.Message)"
+    }
 }
 
 function Get-QbtSession {
@@ -320,6 +470,11 @@ function Update-ProtonPortStatus {
         $script:StalePortSinceAt = $null
         $port = $script:LastPortStatus.Port
         if ($script:PendingPort -ne $port -and $script:LastAppliedPort -ne $port) {
+            # A new forwarded port means Proton reconnected. The adapter change usually started a capture
+            # already; if it was missed, start one before qBittorrent rebinds.
+            if ($script:LastAppliedPort -and -not $script:ReconnectDiag -and $script:Config.DiagEnabled -and $script:Config.DiagReconnectCapture) {
+                Start-ReconnectDiag -Trigger "Proton's forwarded port changed from $($script:LastAppliedPort) to $port" -Ports @([int]$port)
+            }
             Invoke-ApplyPort -Port $port
             if ($script:PendingPort) {
                 $script:LastRetryAt = Get-Date
@@ -476,7 +631,16 @@ function Update-QbtStall {
     # Control: can the tunnel itself reach DHT? If not, qBittorrent is not the problem.
     $prefs = Get-QbtPreferences -QbtUrl $script:Config.QbtUrl -Session $Session
     $bindAddress = Resolve-QbtBindAddress -Config $script:Config -Preferences $prefs
-    if ($bindAddress -eq "0.0.0.0") {
+    if (-not $bindAddress -or $bindAddress -eq "0.0.0.0") {
+        $interfaceBound = ($prefs.PSObject.Properties.Name -contains "current_network_interface") -and
+            "$($prefs.current_network_interface)".Trim()
+        if ($interfaceBound) {
+            # Never check from the default route: qBittorrent only uses its adapter, and the default route
+            # bypasses the VPN.
+            Write-SyncLogOnce -Key "LastStallMessage" -Level "WARN" -Message "$summary, but the address of qBittorrent's network interface is unknown, so the tunnel cannot be checked and qBittorrent is not restarted."
+            return
+        }
+        # qBittorrent uses any interface, so the default route is what it uses too.
         $bindAddress = $null
     }
     $bootstrap = $(if ($prefs.PSObject.Properties.Name -contains "dht_bootstrap_nodes") { [string]$prefs.dht_bootstrap_nodes } else { "" })
@@ -488,15 +652,57 @@ function Update-QbtStall {
         return
     }
     $script:DhtProbeFailed = $false
+    $probeSource = $(if ($bindAddress) { $bindAddress } else { 'the default route' })
 
-    Invoke-QbtRestart -Session $Session -Reason "$summary, yet DHT bootstrap nodes answer the watcher from $(if ($bindAddress) { $bindAddress } else { 'the default route' })"
+    $diagFolder = $null
+    if ($script:Config.DiagEnabled) {
+        # One packet capture at a time: finish a reconnect capture first and keep it, since qBittorrent did not recover.
+        if ($script:ReconnectDiag) {
+            Complete-ReconnectDiag -Keep
+        }
+        try {
+            $diagFolder = Invoke-StallDiagnostics -Config $script:Config -Session $Session -ListenPort ([int]$prefs.listen_port) -AdapterAlias $script:AdapterAlias -Extra @{
+                reason = $summary
+                dhtStallSince = Format-StatusTime $script:DhtStallSinceAt
+                lastAppliedPort = $script:LastAppliedPort
+                protonPort = $(if ($script:LastPortStatus) { "$($script:LastPortStatus.State):$($script:LastPortStatus.Port)" } else { $null })
+                dhtProbe = "bootstrap nodes answered from $probeSource"
+                adapter = $(if ($script:AdapterState) { $script:AdapterState.Signature } else { $null })
+            }
+            Write-SyncLog -LogPath $script:Config.LogPath -Message "Saved diagnostics for the stalled qBittorrent to $diagFolder."
+        }
+        catch {
+            Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Capturing diagnostics for the stalled qBittorrent failed: $($_.Exception.Message)"
+        }
+
+        # The capture restarted DHT. If that alone brought it back, a restart is not needed.
+        try {
+            $after = Get-QbtTransferInfo -QbtUrl $script:Config.QbtUrl -Session $Session
+            if ([int]$after.dht_nodes -gt 0) {
+                Write-SyncLog -LogPath $script:Config.LogPath -Message "qBittorrent's DHT came back after DHT was restarted ($($after.dht_nodes) nodes); not restarting qBittorrent."
+                if ($diagFolder) {
+                    Write-DiagNote -Folder $diagFolder -Message "DHT recovered after the DHT restart ($($after.dht_nodes) nodes); qBittorrent was not restarted."
+                }
+                $script:DhtStallSinceAt = $null
+                $script:LastStallMessage = $null
+                return
+            }
+        }
+        catch {
+            # Fall through to the restart.
+        }
+    }
+
+    Invoke-QbtRestart -Session $Session -DiagFolder $diagFolder -Reason "$summary, yet DHT bootstrap nodes answer the watcher from $probeSource"
 }
 
 function Invoke-QbtRestart {
     param(
         $Session,
         [Parameter(Mandatory = $true)]
-        [string]$Reason
+        [string]$Reason,
+        # Where to save a dump if qBittorrent's shutdown hangs.
+        [string]$DiagFolder
     )
 
     Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Restarting qBittorrent: $Reason."
@@ -508,8 +714,22 @@ function Invoke-QbtRestart {
     $script:LastStallMessage = $null
     Update-WatcherStatus -State "restarting-qbittorrent" -HeartbeatOnly
 
-    $result = Restart-Qbittorrent -Config $script:Config -Session $Session
+    $beforeForceClose = $null
+    $script:HangDiagFolder = $DiagFolder
+    if ($DiagFolder -and $script:Config.DiagDump) {
+        $beforeForceClose = {
+            param($Processes)
+            Save-DiagSnapshot -Folder $script:HangDiagFolder -Name "3-shutdown-hung" -Config $script:Config -AdapterAlias $script:AdapterAlias
+            $bytes = Save-ProcessDump -ProcessId (@($Processes)[0].Id) -Path (Join-Path $script:HangDiagFolder "qbittorrent-shutdown-hung.dmp")
+            Write-DiagNote -Folder $script:HangDiagFolder -Message "qBittorrent's shutdown hung; dumped it ($([math]::Round($bytes / 1MB)) MB) before force-closing it."
+        }
+    }
+
+    $result = Restart-Qbittorrent -Config $script:Config -Session $Session -BeforeForceClose $beforeForceClose
     $script:QbtSession = $result.Session
+    if ($DiagFolder) {
+        Write-DiagNote -Folder $DiagFolder -Message $(if ($result.Success) { "qBittorrent restarted via $($result.LaunchMethod); force-closed: $($result.Forced)." } else { "restart failed: $($result.Message)" })
+    }
     if ($result.Success) {
         Write-SyncLog -LogPath $script:Config.LogPath -Message "qBittorrent restarted (started via $($result.LaunchMethod)$(if ($result.Forced) { ', after force-closing the hung process' }))."
     }
@@ -570,6 +790,43 @@ try {
     }
     Update-WatcherStatus -State "starting"
 
+    if (Clear-StaleDiagCapture -Config $script:Config) {
+        Write-SyncLog -LogPath $script:Config.LogPath -Message "Stopped a packet capture left running by an earlier watcher."
+    }
+    if ($script:Config.DiagEnabled) {
+        if (-not (Test-IsElevated)) {
+            Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Not elevated, so diagnostics are saved without packet captures."
+        }
+        else {
+            try {
+                $captureProblem = Test-DiagPacketCapture -Config $script:Config
+                if ($captureProblem) {
+                    Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Packet capture self-test failed ($captureProblem); diagnostics are saved without packet captures."
+                }
+                else {
+                    Write-SyncLog -LogPath $script:Config.LogPath -Message "Diagnostics are on; packet capture self-test passed. Captures go to $($script:Config.DiagDir)."
+                }
+            }
+            catch {
+                Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Packet capture self-test failed: $($_.Exception.Message)"
+            }
+        }
+        if ($script:Config.DiagQbtUrl) {
+            try {
+                $diagInfo = Get-DiagQbtTransferInfo -Url $script:Config.DiagQbtUrl
+                Write-SyncLog -LogPath $script:Config.LogPath -Message "Diagnostic qBittorrent at $($script:Config.DiagQbtUrl) is $($diagInfo.connection_status) with $($diagInfo.dht_nodes) DHT nodes; it is recorded next to the main one and never restarted."
+            }
+            catch {
+                Write-SyncLog -LogPath $script:Config.LogPath -Level "WARN" -Message "Diagnostic qBittorrent at $($script:Config.DiagQbtUrl) is not answering: $($_.Exception.Message)"
+            }
+        }
+    }
+    Start-NetChangeWatcher
+    $script:AdapterState = Get-ProtonAdapterState -Alias $script:AdapterAlias
+    if ($script:AdapterState.IPv4) {
+        $script:LastTunnelAddress = $script:AdapterState.IPv4
+    }
+
     $script:LastRetryAt = (Get-Date).AddSeconds(-$QbtRetryDelaySeconds)
     $script:NextLivenessAt = Get-Date
     $nextLogReadAt = Get-Date
@@ -584,20 +841,35 @@ try {
                 Start-ProtonLogWatcher
             }
 
-            # Sleep until the next scheduled job, waking early when Windows reports a Proton log write.
+            # Sleep until the next scheduled job, waking early when Windows reports a Proton log write or a
+            # network address change.
             $dueTimes = @($nextLogReadAt, $script:NextLivenessAt, $nextHeartbeatAt)
             if ($script:PendingPort) {
                 $dueTimes += $script:LastRetryAt.AddSeconds($QbtRetryDelaySeconds)
             }
+            if ($script:ReconnectDiag) {
+                $dueTimes += @($script:ReconnectDiag.NextSampleAt, $script:ReconnectDiag.EndAt)
+            }
             $nextDueAt = $dueTimes | Sort-Object | Select-Object -First 1
             $waitSeconds = ($nextDueAt - (Get-Date)).TotalSeconds
 
-            $logChanged = $false
+            $sources = @()
             if ($script:ProtonLogWatcher) {
-                $logChanged = Wait-FileChange -SourceIdentifier $script:LogEventSource -TimeoutSeconds $waitSeconds
+                $sources += $script:LogEventSource
+            }
+            if ($script:NetChangeRegistered) {
+                $sources += $script:NetChangeSource
+            }
+            $received = @()
+            if ($sources.Count) {
+                $received = @(Wait-SyncEvent -Sources $sources -TimeoutSeconds $waitSeconds)
             }
             elseif ($waitSeconds -gt 0) {
                 Start-Sleep -Milliseconds ([int][math]::Ceiling($waitSeconds * 1000))
+            }
+            $logChanged = @($received | Where-Object { $_ -like "$($script:LogEventSource).*" }).Count -gt 0
+            if ($received -contains $script:NetChangeSource) {
+                Update-AdapterState
             }
 
             if ($logChanged -or (Get-Date) -ge $nextLogReadAt) {
@@ -613,6 +885,10 @@ try {
             if ((Get-Date) -ge $script:NextLivenessAt) {
                 $script:NextLivenessAt = (Get-Date).AddSeconds($script:Config.QbtPollIntervalSeconds)
                 Update-QbtLiveness
+            }
+
+            if ($script:ReconnectDiag) {
+                Update-ReconnectDiag
             }
 
             if ($script:Config.AutoReconnect) {
@@ -682,4 +958,8 @@ catch {
 }
 finally {
     Stop-ProtonLogWatcher
+    Stop-NetChangeWatcher
+    if ($script:ReconnectDiag) {
+        Complete-ReconnectDiag -Keep
+    }
 }

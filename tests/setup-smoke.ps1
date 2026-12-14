@@ -116,7 +116,7 @@ function Unregister-ScheduledTask {
 function Start-Sleep { param($Seconds, $Milliseconds) }
 
 $savedEnv = @{}
-$names = @('QBT_URL','QBT_USER','QBT_PASS','PROTON_AUTO_RECONNECT','PROTON_SERVICE_NAMES','SYNC_STATUS_PATH','SYNC_LOG_PATH','QBT_APP_PATH')
+$names = @('QBT_URL','QBT_USER','QBT_PASS','PROTON_AUTO_RECONNECT','PROTON_SERVICE_NAMES','SYNC_STATUS_PATH','SYNC_LOG_PATH','QBT_APP_PATH','DIAG_DIR')
 try {
     foreach ($name in $names) {
         $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -125,6 +125,7 @@ try {
     $env:SYNC_STATUS_PATH = Join-Path $testRoot 'status.json'
     $env:SYNC_LOG_PATH = Join-Path $testRoot 'watch.log'
     $env:QBT_APP_PATH = $fakeQbt
+    $env:DIAG_DIR = Join-Path $testRoot 'diag'
     # setup.ps1 only calls exit on failure, so reset the exit code before each run.
     $global:LASTEXITCODE = 0
     & (Join-Path $testRoot 'setup.ps1')
